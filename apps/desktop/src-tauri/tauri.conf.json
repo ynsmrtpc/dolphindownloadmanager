@@ -12,11 +12,13 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "Dolphin Download Manager",
         "width": 1120,
         "height": 740,
         "minWidth": 840,
-        "minHeight": 540
+        "minHeight": 540,
+        "backgroundColor": "#0b1120"
       }
     ],
     "security": {

@@ -12,6 +12,13 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 tauri-build.workspace = true
 
+[features]
+# Enabled by default so plain `cargo build --release -p ddm-desktop` embeds
+# `frontendDist` (`../dist`) rather than pointing at the Vite devUrl.
+# Pass `--no-default-features` when developing against `bun run dev`.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
 [dependencies]
 ddm-core.workspace = true
 ddm-ipc.workspace = true

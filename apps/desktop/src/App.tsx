@@ -26,13 +26,17 @@ export function App() {
     let cleanup: (() => void) | undefined;
     let disposed = false;
 
-    init().then((fn) => {
-      if (disposed) {
-        fn();
-      } else {
-        cleanup = fn;
-      }
-    });
+    init()
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          cleanup = fn;
+        }
+      })
+      .catch((err) => {
+        console.error("Failed to initialize Dolphin Download Manager UI:", err);
+      });
 
     return () => {
       disposed = true;
