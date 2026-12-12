@@ -7,6 +7,16 @@ interface ErrorBoundaryState {
   error: Error | null;
 }
 
+function formatErrorDetails(error: Error): string {
+  const name = error.name || "Error";
+  const message = error.message || "Unknown error";
+  const header = `${name}: ${message}`;
+  if (!error.stack) return header;
+  return error.stack.startsWith(header)
+    ? error.stack
+    : `${header}\n\n${error.stack}`;
+}
+
 class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryState> {
   state: ErrorBoundaryState = { error: null };
 
@@ -29,8 +39,8 @@ class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryStat
             <p className="mt-2 text-sm text-slate-300">
               The interface encountered an unexpected error while rendering.
             </p>
-            <pre className="mt-4 max-h-48 overflow-auto rounded-lg bg-slate-950 p-3 text-xs text-rose-300">
-              {this.state.error.stack || this.state.error.message}
+            <pre className="mt-4 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-slate-950 p-3 text-xs text-rose-300">
+              {formatErrorDetails(this.state.error)}
             </pre>
             <button
               type="button"

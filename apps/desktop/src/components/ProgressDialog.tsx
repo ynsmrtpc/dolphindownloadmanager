@@ -22,15 +22,17 @@ import {
 import { ModalShell } from "./ui/ModalShell";
 import { SegmentStatusLabel, StatusBadge } from "./ui/StatusBadge";
 
+const EMPTY_SPEED_HISTORY: number[] = [];
+
 export function ProgressDialog() {
   const taskId = useDdmStore((s) => s.progressDialogTaskId);
   const task = useDdmStore((s) =>
     taskId ? s.tasks.find((t) => t.id === taskId) ?? null : null,
   );
   const snap = useDdmStore((s) => (taskId ? s.progressByTask[taskId] : undefined));
-  const speedHistory = useDdmStore((s) =>
-    taskId ? s.taskSpeedHistory[taskId] ?? [] : [],
-  );
+  const speedHistory =
+    useDdmStore((s) => (taskId ? s.taskSpeedHistory[taskId] : undefined)) ??
+    EMPTY_SPEED_HISTORY;
   const lang = useDdmStore((s) => s.lang);
 
   const openProgressDialog = useDdmStore((s) => s.openProgressDialog);

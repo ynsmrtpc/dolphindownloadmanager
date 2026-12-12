@@ -258,11 +258,11 @@ export const useDdmStore = create<DdmStore>((set, get) => ({
         ddmApi.getAppInfo(),
       ]);
       set({
-        tasks,
-        categories,
-        queues,
-        settings,
-        appInfo,
+        tasks: Array.isArray(tasks) ? tasks : [],
+        categories: Array.isArray(categories) ? categories : [],
+        queues: Array.isArray(queues) ? queues : [],
+        settings: settings ?? null,
+        appInfo: appInfo ?? null,
         loading: false,
       });
     } catch (err) {

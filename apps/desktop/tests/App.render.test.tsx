@@ -1,0 +1,254 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import React from "react";
+import { renderToString } from "react-dom/server";
+import App from "../src/App";
+import { ddmApi } from "../src/api/tauri";
+import { useDdmStore } from "../src/stores/useDdmStore";
+
+const ORIGINAL_USE_SYNC_EXTERNAL_STORE = React.useSyncExternalStore;
+
+function resetStore() {
+  React.useSyncExternalStore = ORIGINAL_USE_SYNC_EXTERNAL_STORE;
+  useDdmStore.setState({
+    initialized: false,
+    loading: false,
+    tasks: [],
+    progressByTask: {},
+    taskSpeedHistory: {},
+    globalSpeedHistory: new Array(60).fill(0),
+    categories: [],
+    queues: [],
+    activeQueues: {},
+    settings: null,
+    appInfo: null,
+    theme: "dark",
+    lang: "tr",
+    filter: { kind: "view", view: "all" },
+    searchQuery: "",
+    sortField: "created_at",
+    sortDirection: "desc",
+    selectedIds: [],
+    lastSelectedId: null,
+    activeModal: null,
+    progressDialogTaskId: null,
+    grabber: { jobId: null, running: false, items: [], error: null },
+    toasts: [],
+    clipboardPromptUrl: null,
+  });
+}
+
+/**
+ * Wraps React.useSyncExternalStore during SSR so that:
+ * 1. Both getSnapshot() and getServerSnapshot() are verified to return referentially
+ *    stable snapshots on repeated calls (Object.is(a, b) === true), catching any
+ *    Zustand v5 selector that allocates fresh objects/arrays (React error #185).
+ * 2. SSR renders the live store state (`getSnapshot`) rather than `getInitialState`.
+ */
+function withClientSnapshotVerification<T>(fn: () => T): T {
+  React.useSyncExternalStore = ((subscribe, getSnapshot, getServerSnapshot) => {
+    const snap1 = getSnapshot();
+    const snap2 = getSnapshot();
+    if (!Object.is(snap1, snap2)) {
+      throw new Error(
+        "Unstable useSyncExternalStore getSnapshot() detected (would trigger React #185 infinite re-render loop)",
+      );
+    }
+    if (getServerSnapshot) {
+      const ssr1 = getServerSnapshot();
+      const ssr2 = getServerSnapshot();
+      if (!Object.is(ssr1, ssr2)) {
+        throw new Error(
+          "Unstable useSyncExternalStore getServerSnapshot() detected",
+        );
+      }
+    }
+    return ORIGINAL_USE_SYNC_EXTERNAL_STORE(subscribe, getSnapshot, getSnapshot);
+  }) as typeof React.useSyncExternalStore;
+
+  try {
+    return fn();
+  } finally {
+    React.useSyncExternalStore = ORIGINAL_USE_SYNC_EXTERNAL_STORE;
+  }
+}
+
+/** Extracts `useDdmStore((s) => ...)` selector expressions using balanced parentheses. */
+function extractSelectors(source: string): string[] {
+  const results: string[] = [];
+  const needle = "useDdmStore(";
+  let pos = 0;
+
+  while (true) {
+    const start = source.indexOf(needle, pos);
+    if (start === -1) break;
+    let i = start + needle.length;
+    let depth = 1;
+    let inSingle = false;
+    let inDouble = false;
+    let inTemplate = false;
+    let escaped = false;
+
+    while (i < source.length && depth > 0) {
+      const ch = source[i];
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (inSingle) {
+        if (ch === "'") inSingle = false;
+      } else if (inDouble) {
+        if (ch === '"') inDouble = false;
+      } else if (inTemplate) {
+        if (ch === "`") inTemplate = false;
+      } else if (ch === "'") {
+        inSingle = true;
+      } else if (ch === '"') {
+        inDouble = true;
+      } else if (ch === "`") {
+        inTemplate = true;
+      } else if (ch === "(") {
+        depth++;
+      } else if (ch === ")") {
+        depth--;
+      }
+      i++;
+    }
+
+    if (depth === 0) {
+      const arg = source
+        .slice(start + needle.length, i - 1)
+        .trim()
+        .replace(/,\s*$/, "");
+      if (arg.startsWith("(s)")) {
+        results.push(arg);
+      }
+    }
+    pos = i;
+  }
+
+  return results;
+}
+
+afterEach(() => {
+  resetStore();
+});
+
+describe("Dolphin Download Manager UI render checks", () => {
+  it("renders <App /> cleanly in empty initial state with stable snapshots", () => {
+    resetStore();
+    const html = withClientSnapshotVerification(() => renderToString(<App />));
+    expect(html).toContain("Dolphin DM");
+  });
+
+  it("renders <App /> cleanly with populated mock backend data and stable snapshots", async () => {
+    await useDdmStore.getState().refreshAll();
+    const state = useDdmStore.getState();
+    expect(state.tasks.length).toBeGreaterThan(0);
+
+    const html = withClientSnapshotVerification(() => renderToString(<App />));
+    expect(html).toContain("Dolphin DM");
+    expect(html).toContain(state.tasks[0].filename);
+    expect(html).toContain(state.queues[0].name);
+  });
+
+  it("renders ProgressDialog and all feature modals without throwing", async () => {
+    const [tasks, categories, queues, settings, appInfo] = await Promise.all([
+      ddmApi.listDownloads(),
+      ddmApi.listCategories(),
+      ddmApi.listQueues(),
+      ddmApi.getSettings(),
+      ddmApi.getAppInfo(),
+    ]);
+    const task = tasks[0];
+    expect(task).toBeDefined();
+
+    useDdmStore.setState({
+      tasks,
+      categories,
+      queues,
+      settings,
+      appInfo,
+      progressDialogTaskId: task.id,
+      toasts: [{ id: "t1", kind: "info", title: "Ready", detail: "OK" }],
+      clipboardPromptUrl: "https://example.com/archive.zip",
+    });
+
+    const modalCases: Array<{
+      modal: Parameters<ReturnType<typeof useDdmStore.getState>["openModal"]>[0];
+      expectedText: string;
+    }> = [
+      { modal: null, expectedText: task.filename },
+      {
+        modal: { type: "add_download", initialUrl: "https://example.com/file.iso" },
+        expectedText: "https://example.com/file.iso",
+      },
+      { modal: { type: "batch_download" }, expectedText: "part_[001-012].zip" },
+      { modal: { type: "site_grabber" }, expectedText: "https://example.com/downloads/" },
+      { modal: { type: "scheduler", queueId: queues[0]?.id }, expectedText: queues[0].name },
+      { modal: { type: "refresh_url", taskId: task.id }, expectedText: task.url },
+      { modal: { type: "verify_checksum", taskId: task.id }, expectedText: "SHA-256" },
+      { modal: { type: "task_speed_limit", taskId: task.id }, expectedText: task.filename },
+      { modal: { type: "settings", tab: "general" }, expectedText: settings.default_download_dir },
+      { modal: { type: "settings", tab: "connection" }, expectedText: settings.user_agent },
+      { modal: { type: "settings", tab: "categories" }, expectedText: categories[0].save_dir },
+      { modal: { type: "settings", tab: "browser" }, expectedText: "com.dolphin.downloadmanager" },
+      { modal: { type: "settings", tab: "post" }, expectedText: settings.ffmpeg_path ?? "" },
+    ];
+
+    for (const { modal, expectedText } of modalCases) {
+      useDdmStore.setState({ activeModal: modal });
+      const html = withClientSnapshotVerification(() => renderToString(<App />));
+      expect(html).toContain(expectedText);
+    }
+  });
+
+  it("every useDdmStore selector in src/ returns a referentially stable value across repeated calls", async () => {
+    await useDdmStore.getState().refreshAll();
+    const emptyState = useDdmStore.getInitialState();
+    const populatedState = useDdmStore.getState();
+    const sampleTask = populatedState.tasks[0];
+    const sampleTaskId = sampleTask.id;
+
+    const glob = new Bun.Glob("src/**/*.{ts,tsx}");
+    let checkedCount = 0;
+
+    for await (const file of glob.scan(".")) {
+      const content = await Bun.file(file).text();
+      const selectors = extractSelectors(content);
+      for (const expr of selectors) {
+        const selectorFn = new Function(
+          "taskId",
+          "task",
+          `return (${expr});`,
+        )(sampleTaskId, sampleTask) as (s: typeof emptyState) => unknown;
+
+        for (const [label, state] of [
+          ["empty", emptyState],
+          ["populated", populatedState],
+        ] as const) {
+          const snap1 = selectorFn(state);
+          const snap2 = selectorFn(state);
+          expect(
+            Object.is(snap1, snap2),
+            `Unstable selector in ${file} (${label}): ${expr}`,
+          ).toBe(true);
+        }
+
+        // Also verify with taskId = null for ProgressDialog-style selectors
+        const nullIdSelectorFn = new Function(
+          "taskId",
+          "task",
+          `return (${expr});`,
+        )(null, sampleTask) as (s: typeof emptyState) => unknown;
+        expect(
+          Object.is(nullIdSelectorFn(emptyState), nullIdSelectorFn(emptyState)),
+          `Unstable selector in ${file} (null taskId): ${expr}`,
+        ).toBe(true);
+
+        checkedCount++;
+      }
+    }
+
+    expect(checkedCount).toBeGreaterThan(50);
+  });
+});
