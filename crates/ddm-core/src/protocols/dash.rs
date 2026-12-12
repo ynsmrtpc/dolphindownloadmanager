@@ -187,7 +187,7 @@ impl DashManifest {
             first.is_default = true;
         }
 
-        audio_tracks.sort_by(|a, b| b.bandwidth.unwrap_or(0).cmp(&a.bandwidth.unwrap_or(0)));
+        audio_tracks.sort_by_key(|a| std::cmp::Reverse(a.bandwidth.unwrap_or(0)));
         if let Some(first) = audio_tracks.first_mut() {
             first.is_default = true;
         }

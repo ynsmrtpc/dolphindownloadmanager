@@ -239,10 +239,12 @@ async fn ftp_probe_full_download_and_resume_pasv() {
     let full_dest = temp_dir.join("full.bin");
     let progress_calls = Arc::new(AtomicUsize::new(0));
     let pc = Arc::clone(&progress_calls);
-    let mut opts = FtpOptions::default();
-    opts.progress_callback = Some(Arc::new(move |_| {
-        pc.fetch_add(1, Ordering::Relaxed);
-    }));
+    let opts = FtpOptions {
+        progress_callback: Some(Arc::new(move |_| {
+            pc.fetch_add(1, Ordering::Relaxed);
+        })),
+        ..Default::default()
+    };
     let res = download_ftp(&url, &full_dest, &opts, CancellationToken::new())
         .await
         .expect("full ftp download");
@@ -601,8 +603,7 @@ async fn dash_concurrent_dual_track_download() {
     routes.insert("/a/1.m4s".into(), ("audio/mp4".into(), b"A_1".to_vec()));
 
     let addr = spawn_mock_http_server(routes).await;
-    let mpd = format!(
-        r#"<MPD type="static" mediaPresentationDuration="PT8S">
+    let mpd = r#"<MPD type="static" mediaPresentationDuration="PT8S">
   <Period>
     <AdaptationSet contentType="video" mimeType="video/mp4">
       <SegmentTemplate timescale="1000" initialization="v/init.mp4" media="v/$Number$.m4s">
@@ -616,7 +617,7 @@ async fn dash_concurrent_dual_track_download() {
     </AdaptationSet>
   </Period>
 </MPD>"#
-    );
+        .to_string();
 
     let manifest = parse_mpd(&mpd, &format!("http://{addr}/manifest.mpd")).expect("parse mpd");
     let v_rep = manifest.best_video_representation().expect("best video");

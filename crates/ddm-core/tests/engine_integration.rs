@@ -5,7 +5,7 @@ use ddm_core::models::{
 use ddm_core::storage::Database;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -255,10 +255,10 @@ fn temp_test_dir(name: &str) -> PathBuf {
     p
 }
 
-fn fast_retry_db(dest_dir: &PathBuf) -> Arc<Database> {
+fn fast_retry_db(dest_dir: &Path) -> Arc<Database> {
     let db = Arc::new(Database::in_memory().unwrap());
     let mut settings = db.get_settings().unwrap();
-    settings.default_download_dir = dest_dir.clone();
+    settings.default_download_dir = dest_dir.to_path_buf();
     settings.retry_delay_secs = 0; // 50ms exponential base for fast deterministic tests
     settings.max_retries = 4;
     db.save_settings(&settings).unwrap();

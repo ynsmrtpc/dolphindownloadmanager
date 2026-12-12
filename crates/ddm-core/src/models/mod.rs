@@ -428,6 +428,7 @@ pub struct TaskProgressSnapshot {
 /// Real-time domain events emitted by the engine for UI, IPC, and CLI subscribers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum DownloadEvent {
     TaskAdded {
         task: DownloadTask,

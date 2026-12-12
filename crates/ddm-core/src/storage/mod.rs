@@ -185,7 +185,8 @@ impl Database {
         let base_dir = AppSettings::default().default_download_dir;
         let conn = self.lock()?;
 
-        let default_categories: Vec<(&str, &str, Vec<&str>, PathBuf, &str, bool)> = vec![
+        type CategorySeed<'a> = (&'a str, &'a str, Vec<&'a str>, PathBuf, &'a str, bool);
+        let default_categories: Vec<CategorySeed<'_>> = vec![
             (
                 "compressed",
                 "Compressed",

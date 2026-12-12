@@ -205,11 +205,13 @@ async fn run_probe(
 ) -> Result<()> {
     let protocol = detect_protocol(&url, None);
     if protocol == Protocol::Hls {
-        let mut req_cfg = HlsRequestConfig::default();
-        req_cfg.referer = referer;
-        req_cfg.cookies = cookie;
-        req_cfg.user_agent = user_agent;
-        req_cfg.headers = headers;
+        let req_cfg = HlsRequestConfig {
+            referer,
+            cookies: cookie,
+            user_agent,
+            headers,
+            ..Default::default()
+        };
         let info = inspect_hls(&url, &req_cfg).await?;
         println!("Protocol     : HLS");
         println!("Manifest URL : {}", info.manifest_url);
@@ -541,8 +543,8 @@ fn run_list(
     }
 
     println!(
-        "{:<36}  {:<11}  {:>10}  {:>10}  {}",
-        "ID", "STATUS", "DONE", "TOTAL", "FILENAME"
+        "{:<36}  {:<11}  {:>10}  {:>10}  FILENAME",
+        "ID", "STATUS", "DONE", "TOTAL"
     );
     for task in tasks.into_iter().take(limit) {
         let total = task

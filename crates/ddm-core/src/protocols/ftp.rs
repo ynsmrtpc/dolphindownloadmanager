@@ -338,6 +338,7 @@ impl FtpClient {
         let mut file = if offset > 0 {
             let mut f = tokio::fs::OpenOptions::new()
                 .create(true)
+                .truncate(false)
                 .write(true)
                 .open(dest_path)
                 .await?;
@@ -530,10 +531,7 @@ pub async fn download_ftp(
 }
 
 fn ftp_proto_err(code: u16, msg: &str) -> DdmError {
-    DdmError::Io(std::io::Error::new(
-        ErrorKind::Other,
-        format!("FTP error {code}: {msg}"),
-    ))
+    DdmError::Io(std::io::Error::other(format!("FTP error {code}: {msg}")))
 }
 
 fn parse_epsv_port(msg: &str) -> Option<u16> {

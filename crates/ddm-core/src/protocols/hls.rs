@@ -935,7 +935,7 @@ fn parse_attribute_list(input: &str) -> HashMap<String, String> {
         // Read key up to '='
         let key_start = start;
         let mut eq_idx = None;
-        while let Some((idx, ch)) = chars.next() {
+        for (idx, ch) in chars.by_ref() {
             if ch == '=' {
                 eq_idx = Some(idx);
                 break;
