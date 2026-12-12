@@ -44,7 +44,9 @@ pub fn start_background_services(app: &AppHandle, state: &AppState) {
         "scheduler",
     );
 
-    Arc::clone(&state.scheduler).spawn(state.shutdown_token.child_token());
+    tauri::async_runtime::spawn(
+        Arc::clone(&state.scheduler).run(state.shutdown_token.child_token()),
+    );
 
     spawn_ipc_and_http_bridge(state.clone());
     spawn_clipboard_monitor(app.clone(), state.clone());

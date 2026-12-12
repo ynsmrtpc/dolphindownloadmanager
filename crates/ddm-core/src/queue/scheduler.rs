@@ -280,30 +280,35 @@ impl QueueScheduler {
         Ok(reports)
     }
 
-    /// Spawns the background tokio scheduler loop until `cancel` is triggered.
-    pub fn spawn(self: Arc<Self>, cancel: CancellationToken) -> JoinHandle<()> {
-        tokio::spawn(async move {
-            if let Err(err) = self.apply_launch_schedules().await {
-                warn!("failed to apply queue launch schedules: {err}");
-            }
+    /// Runs the background scheduler loop until `cancel` is triggered.
+    pub async fn run(self: Arc<Self>, cancel: CancellationToken) {
+        if let Err(err) = self.apply_launch_schedules().await {
+            warn!("failed to apply queue launch schedules: {err}");
+        }
 
-            let mut ticker = tokio::time::interval(self.tick_interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut ticker = tokio::time::interval(self.tick_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => {
-                        debug!("queue scheduler shutting down");
-                        break;
-                    }
-                    _ = ticker.tick() => {
-                        if let Err(err) = self.tick_once().await {
-                            warn!("queue scheduler tick error: {err}");
-                        }
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    debug!("queue scheduler shutting down");
+                    break;
+                }
+                _ = ticker.tick() => {
+                    if let Err(err) = self.tick_once().await {
+                        warn!("queue scheduler tick error: {err}");
                     }
                 }
             }
-        })
+        }
+    }
+
+    /// Spawns the background tokio scheduler loop until `cancel` is triggered.
+    ///
+    /// Must be called from within an active Tokio runtime context.
+    pub fn spawn(self: Arc<Self>, cancel: CancellationToken) -> JoinHandle<()> {
+        tokio::spawn(self.run(cancel))
     }
 
     async fn process_queue(

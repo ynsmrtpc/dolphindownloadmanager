@@ -23,11 +23,12 @@ pub fn run() {
 
     tauri::Builder::default()
         .setup(|app| {
-            let state = tauri::async_runtime::block_on(async { AppState::open_default() })
-                .map_err(std::io::Error::other)?;
-
-            app.manage(state.clone());
-            background::start_background_services(app.handle(), &state);
+            tauri::async_runtime::block_on(async {
+                let state = AppState::open_default().map_err(std::io::Error::other)?;
+                app.manage(state.clone());
+                background::start_background_services(app.handle(), &state);
+                Ok::<_, std::io::Error>(())
+            })?;
             tray::setup_tray(app.handle())?;
             Ok(())
         })
