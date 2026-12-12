@@ -1,27 +1,22 @@
-//! Shared IPC protocol definitions between DDM daemon, desktop UI, CLI, and native browser host.
+//! Shared IPC protocol, framing, Unix socket/Named Pipe transport, and localhost HTTP bridge.
 
-use ddm_core::{DownloadEvent, DownloadTask, NewDownloadRequest};
-use serde::{Deserialize, Serialize};
-use uuid::Uuid;
+pub mod error;
+pub mod framing;
+pub mod handler;
+pub mod http;
+pub mod transport;
+pub mod types;
 
-/// IPC request envelope sent by clients to the DDM engine/daemon.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "method", content = "params", rename_all = "snake_case")]
-pub enum IpcRequest {
-    Ping,
-    AddDownload(NewDownloadRequest),
-    PauseDownload { id: Uuid },
-    ResumeDownload { id: Uuid },
-    CancelDownload { id: Uuid },
-    ListDownloads,
-}
-
-/// IPC response envelope returned to clients.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum IpcResponse {
-    Ok { data: serde_json::Value },
-    Tasks { tasks: Vec<DownloadTask> },
-    Event(DownloadEvent),
-    Error { message: String },
-}
+pub use error::{IpcError, IpcResult};
+pub use framing::{
+    read_frame, read_frame_sync, read_json_frame, read_json_frame_sync, write_frame,
+    write_frame_sync, write_json_frame, write_json_frame_sync,
+};
+pub use handler::{dispatch_request, EngineIpcHandler, IpcHandler};
+pub use http::LocalHttpBridge;
+pub use transport::{default_socket_path, IpcClient, IpcServer, IpcServerConfig};
+pub use types::{
+    BrowserBatchPayload, BrowserDownloadPayload, IpcRequest, IpcResponse, StatusSummary, APP_NAME,
+    APP_VERSION, DEFAULT_HTTP_BRIDGE_ADDR, DEFAULT_HTTP_BRIDGE_PORT, MAX_FRAME_SIZE,
+    NATIVE_HOST_ID,
+};

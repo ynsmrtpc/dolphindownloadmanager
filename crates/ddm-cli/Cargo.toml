@@ -4,10 +4,22 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "ddm"
+path = "src/main.rs"
+
 [dependencies]
+anyhow.workspace = true
 ddm-core.workspace = true
 ddm-ipc.workspace = true
-anyhow.workspace = true
+dirs.workspace = true
 tokio.workspace = true
-tracing.workspace = true
+tokio-util.workspace = true
 tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+hex.workspace = true
+sha2.workspace = true

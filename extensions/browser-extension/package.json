@@ -1,0 +1,11 @@
+{
+  "name": "dolphin-browser-extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Dolphin Download Manager browser extension for Chrome and Firefox (MV3)",
+  "scripts": {
+    "build": "bun run build.ts",
+    "test": "bun test"
+  }
+}

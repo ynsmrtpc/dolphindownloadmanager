@@ -1,0 +1,141 @@
+export type BypassKey = 'Alt' | 'Control' | 'Shift';
+
+export type MediaFormat = 'HLS' | 'DASH' | 'MP4' | 'WEBM' | 'MKV' | 'AUDIO' | 'OTHER';
+
+export type MediaCategory = 'hls' | 'dash' | 'video' | 'audio';
+
+export const DEFAULT_INTERCEPTED_EXTENSIONS: readonly string[] = [
+  'zip',
+  'rar',
+  '7z',
+  'tar',
+  'gz',
+  'bz2',
+  'xz',
+  'zst',
+  'exe',
+  'msi',
+  'dmg',
+  'pkg',
+  'deb',
+  'rpm',
+  'AppImage',
+  'iso',
+  'img',
+  'pdf',
+  'mp4',
+  'mkv',
+  'webm',
+  'mov',
+  'avi',
+  'wmv',
+  'flv',
+  'm4v',
+  'mp3',
+  'flac',
+  'wav',
+  'aac',
+  'ogg',
+  'm4a',
+  'opus',
+  'apk',
+  'ipa',
+  'bin',
+  'torrent',
+];
+
+export interface ExtensionSettings {
+  enabled: boolean;
+  interceptExtensions: string[];
+  minFileSizeKb: number;
+  excludedDomains: string[];
+  bypassKey: BypassKey;
+  showVideoPanel: boolean;
+  httpBridgePort: number;
+}
+
+export const DEFAULT_SETTINGS: ExtensionSettings = {
+  enabled: true,
+  interceptExtensions: [...DEFAULT_INTERCEPTED_EXTENSIONS],
+  minFileSizeKb: 0,
+  excludedDomains: [],
+  bypassKey: 'Alt',
+  showVideoPanel: true,
+  httpBridgePort: 17420,
+};
+
+export interface DetectedMedia {
+  id: string;
+  url: string;
+  canonicalUrl: string;
+  filename: string;
+  format: MediaFormat;
+  mediaType: MediaCategory;
+  contentType?: string;
+  sizeBytes?: number;
+  quality?: string;
+  referer?: string;
+  tabId: number;
+  detectedAt: number;
+}
+
+export interface DownloadPayload {
+  url: string;
+  filename?: string;
+  referer?: string;
+  user_agent?: string;
+  cookies?: string;
+  headers?: Record<string, string>;
+  media_type?: string;
+  quality?: string;
+}
+
+export type NativeMessageRequest =
+  | { type: 'ping' }
+  | { type: 'add_download'; payload: DownloadPayload }
+  | { type: 'add_batch'; payload: { items: DownloadPayload[] } }
+  | { type: 'get_status' };
+
+export type BridgeTransport = 'native' | 'http' | 'none';
+
+export interface DdmStatusSnapshot {
+  version?: string;
+  activeDownloads: number;
+  totalSpeedBps: number;
+}
+
+export interface BridgeResponse<T = unknown> {
+  ok: boolean;
+  transport: BridgeTransport;
+  data?: T;
+  error?: string;
+}
+
+export interface DownloadFilterInput {
+  url: string;
+  finalUrl?: string;
+  filename?: string;
+  mime?: string;
+  fileSize?: number;
+  totalBytes?: number;
+  referrer?: string;
+  byExtensionId?: string;
+}
+
+export interface PageLinkItem {
+  url: string;
+  filename?: string;
+  text?: string;
+}
+
+export type ExtRuntimeMessage =
+  | { type: 'bypass_state'; held: boolean }
+  | { type: 'get_content_init' }
+  | { type: 'media_updated'; media: DetectedMedia[] }
+  | { type: 'settings_updated'; settings: ExtensionSettings }
+  | { type: 'download_media'; media: DetectedMedia }
+  | { type: 'collect_page_links' }
+  | { type: 'get_tab_media'; tabId?: number }
+  | { type: 'get_bridge_status' }
+  | { type: 'get_settings' }
+  | { type: 'update_settings'; patch: Partial<ExtensionSettings> };

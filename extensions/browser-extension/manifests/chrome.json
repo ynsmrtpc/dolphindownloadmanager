@@ -1,0 +1,47 @@
+{
+  "manifest_version": 3,
+  "name": "Dolphin Download Manager",
+  "short_name": "Dolphin",
+  "version": "0.1.0",
+  "description": "High-speed download interception and HLS/DASH/MP4 video sniffer for Dolphin Download Manager.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "Dolphin Download Manager",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background/service_worker.js",
+    "type": "module"
+  },
+  "permissions": [
+    "downloads",
+    "nativeMessaging",
+    "cookies",
+    "contextMenus",
+    "webRequest",
+    "storage",
+    "tabs",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "<all_urls>",
+    "http://127.0.0.1:17420/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content/video_panel.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}
