@@ -1,31 +1,107 @@
-import { Download } from "lucide-react";
-import { create } from "zustand";
-
-interface AppStore {
-  statusText: string;
-  setStatusText: (text: string) => void;
-}
-
-const useAppStore = create<AppStore>((set) => ({
-  statusText: "Ready",
-  setStatusText: (statusText) => set({ statusText }),
-}));
+import { useEffect } from "react";
+import { AddDownloadModal } from "./components/AddDownloadModal";
+import { BatchDownloadModal } from "./components/BatchDownloadModal";
+import { DownloadTable } from "./components/DownloadTable";
+import { ProgressDialog } from "./components/ProgressDialog";
+import { RefreshUrlModal } from "./components/RefreshUrlModal";
+import { SchedulerModal } from "./components/SchedulerModal";
+import { SettingsModal } from "./components/SettingsModal";
+import { Sidebar } from "./components/Sidebar";
+import { SiteGrabberModal } from "./components/SiteGrabberModal";
+import { StatusBar } from "./components/StatusBar";
+import {
+  ChecksumVerifyModal,
+  TaskSpeedLimitModal,
+} from "./components/TaskActionModals";
+import { ToastContainer } from "./components/ToastContainer";
+import { Toolbar } from "./components/Toolbar";
+import { useDdmStore } from "./stores/useDdmStore";
 
 export function App() {
-  const statusText = useAppStore((s) => s.statusText);
+  const init = useDdmStore((s) => s.init);
+  const activeModal = useDdmStore((s) => s.activeModal);
+  const openModal = useDdmStore((s) => s.openModal);
+
+  useEffect(() => {
+    let cleanup: (() => void) | undefined;
+    let disposed = false;
+
+    init().then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        cleanup = fn;
+      }
+    });
+
+    return () => {
+      disposed = true;
+      cleanup?.();
+    };
+  }, [init]);
 
   return (
-    <main className="flex min-h-screen flex-col items-center justify-center gap-4 bg-slate-950 p-6 text-slate-100">
-      <div className="flex items-center gap-3 rounded-xl border border-slate-800 bg-slate-900/70 px-6 py-4 shadow-lg">
-        <Download className="h-7 w-7 text-sky-400" />
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">
-            Dolphin Download Manager
-          </h1>
-          <p className="text-sm text-slate-400">Workspace skeleton · {statusText}</p>
-        </div>
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      <Toolbar />
+
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <Sidebar />
+        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          <DownloadTable />
+        </main>
       </div>
-    </main>
+
+      <StatusBar />
+
+      {/* Signature Live Multi-Segment Download Dialog */}
+      <ProgressDialog />
+
+      {/* Feature Modals */}
+      {activeModal?.type === "add_download" && (
+        <AddDownloadModal
+          initialUrl={activeModal.initialUrl}
+          onClose={() => openModal(null)}
+        />
+      )}
+      {activeModal?.type === "batch_download" && (
+        <BatchDownloadModal onClose={() => openModal(null)} />
+      )}
+      {activeModal?.type === "site_grabber" && (
+        <SiteGrabberModal onClose={() => openModal(null)} />
+      )}
+      {activeModal?.type === "scheduler" && (
+        <SchedulerModal
+          initialQueueId={activeModal.queueId}
+          onClose={() => openModal(null)}
+        />
+      )}
+      {activeModal?.type === "refresh_url" && (
+        <RefreshUrlModal
+          taskId={activeModal.taskId}
+          onClose={() => openModal(null)}
+        />
+      )}
+      {activeModal?.type === "verify_checksum" && (
+        <ChecksumVerifyModal
+          taskId={activeModal.taskId}
+          onClose={() => openModal(null)}
+        />
+      )}
+      {activeModal?.type === "task_speed_limit" && (
+        <TaskSpeedLimitModal
+          taskId={activeModal.taskId}
+          onClose={() => openModal(null)}
+        />
+      )}
+      {activeModal?.type === "settings" && (
+        <SettingsModal
+          initialTab={activeModal.tab}
+          onClose={() => openModal(null)}
+        />
+      )}
+
+      <ToastContainer />
+    </div>
   );
 }
 
