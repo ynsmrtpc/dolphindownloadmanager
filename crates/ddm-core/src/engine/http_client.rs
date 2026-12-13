@@ -23,6 +23,149 @@ pub struct ProbeResult {
     pub filename: String,
 }
 
+/// Returns `true` for internal DDM metadata headers (`x-ddm-*`) that must never be sent over the wire.
+pub(crate) fn is_internal_header(name: &str) -> bool {
+    name.trim().to_ascii_lowercase().starts_with("x-ddm-")
+}
+
+/// Strips `\r`, `\n`, control characters, and non-visible-ASCII bytes so dirty browser
+/// header values never cause `http::HeaderValue` / `reqwest` builder failures.
+pub(crate) fn sanitize_header_value(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| c == '\t' || (' '..='~').contains(&c))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn percent_encode_non_ascii(input: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b == b'\t' || (0x20..=0x7E).contains(&b) {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Validates or percent-encodes a `Referer` header value so non-ASCII URLs/paths remain valid.
+pub(crate) fn sanitize_referer_value(raw: &str) -> Option<HeaderValue> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| !c.is_ascii_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    if let Ok(val) = HeaderValue::from_str(&cleaned) {
+        return Some(val);
+    }
+
+    let candidate = Url::parse(&cleaned)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| cleaned.clone());
+    let encoded = percent_encode_non_ascii(&candidate);
+    match HeaderValue::from_str(&encoded) {
+        Ok(val) => Some(val),
+        Err(e) => {
+            tracing::warn!(error = %e, "skipping invalid Referer header value");
+            None
+        }
+    }
+}
+
+/// Sanitizes custom `User-Agent` strings, falling back to `fallback` if empty or invalid.
+pub(crate) fn sanitize_user_agent(user_agent: Option<&str>, fallback: &str) -> HeaderValue {
+    if let Some(raw) = user_agent {
+        let sanitized = sanitize_header_value(raw);
+        if !sanitized.is_empty() {
+            if let Ok(val) = HeaderValue::from_str(&sanitized) {
+                return val;
+            }
+            tracing::warn!("invalid User-Agent header value; falling back to default");
+        } else if !raw.trim().is_empty() {
+            tracing::warn!("User-Agent header had no valid ASCII characters; falling back to default");
+        }
+    }
+    HeaderValue::from_str(fallback).unwrap_or_else(|_| {
+        HeaderValue::from_static(concat!("DolphinDownloadManager/", env!("CARGO_PKG_VERSION")))
+    })
+}
+
+/// Builds a sanitized `HeaderMap` for outgoing HTTP requests, filtering internal `x-ddm-*`
+/// headers and sanitizing/skipping invalid or non-ASCII values instead of failing requests.
+pub(crate) fn build_sanitized_header_map(
+    headers: &HashMap<String, String>,
+    cookies: Option<&str>,
+    referer: Option<&str>,
+) -> HeaderMap {
+    let mut map = HeaderMap::new();
+
+    for (k, v) in headers {
+        let trimmed_key = k.trim();
+        if trimmed_key.is_empty() || is_internal_header(trimmed_key) {
+            continue;
+        }
+        let Ok(name) = HeaderName::from_bytes(trimmed_key.as_bytes()) else {
+            tracing::warn!(header = %k, "skipping invalid HTTP header name");
+            continue;
+        };
+        if name == REFERER {
+            if let Some(val) = sanitize_referer_value(v) {
+                map.insert(REFERER, val);
+            }
+            continue;
+        }
+        let sanitized = sanitize_header_value(v);
+        if sanitized.is_empty() && !v.trim().is_empty() {
+            tracing::warn!(
+                header = %trimmed_key,
+                "skipping HTTP header whose value had no valid ASCII characters"
+            );
+            continue;
+        }
+        match HeaderValue::from_str(&sanitized) {
+            Ok(val) => {
+                map.insert(name, val);
+            }
+            Err(e) => {
+                tracing::warn!(header = %trimmed_key, error = %e, "skipping invalid HTTP header value");
+            }
+        }
+    }
+
+    if let Some(cookie_str) = cookies {
+        let sanitized = sanitize_header_value(cookie_str);
+        if !sanitized.is_empty() {
+            match HeaderValue::from_str(&sanitized) {
+                Ok(val) => {
+                    map.insert(COOKIE, val);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "skipping invalid Cookie header value");
+                }
+            }
+        } else if !cookie_str.trim().is_empty() {
+            tracing::warn!("skipping Cookie header whose value had no valid ASCII characters");
+        }
+    }
+
+    if let Some(ref_str) = referer {
+        if let Some(val) = sanitize_referer_value(ref_str) {
+            map.insert(REFERER, val);
+        }
+    }
+
+    map
+}
+
 /// Builds a `reqwest::Client` configured for HTTP/1.1 + HTTP/2 (rustls),
 /// proxy routing, timeouts, and default request headers.
 pub fn build_http_client(
@@ -33,38 +176,11 @@ pub fn build_http_client(
     cookies: Option<&str>,
     referer: Option<&str>,
 ) -> DdmResult<Client> {
-    let mut default_headers = HeaderMap::new();
-    for (k, v) in headers {
-        let name = HeaderName::from_bytes(k.trim().as_bytes()).map_err(|e| {
-            DdmError::InvalidInput(format!("invalid header name '{k}': {e}"))
-        })?;
-        let val = HeaderValue::from_str(v).map_err(|e| {
-            DdmError::InvalidInput(format!("invalid header value for '{k}': {e}"))
-        })?;
-        default_headers.insert(name, val);
-    }
-
-    if let Some(cookie_str) = cookies {
-        if !cookie_str.trim().is_empty() {
-            let val = HeaderValue::from_str(cookie_str.trim()).map_err(|e| {
-                DdmError::InvalidInput(format!("invalid Cookie header value: {e}"))
-            })?;
-            default_headers.insert(COOKIE, val);
-        }
-    }
-
-    if let Some(ref_str) = referer {
-        if !ref_str.trim().is_empty() {
-            let val = HeaderValue::from_str(ref_str.trim()).map_err(|e| {
-                DdmError::InvalidInput(format!("invalid Referer header value: {e}"))
-            })?;
-            default_headers.insert(REFERER, val);
-        }
-    }
-
-    let ua = user_agent
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(concat!("DolphinDownloadManager/", env!("CARGO_PKG_VERSION")));
+    let default_headers = build_sanitized_header_map(headers, cookies, referer);
+    let ua = sanitize_user_agent(
+        user_agent,
+        concat!("DolphinDownloadManager/", env!("CARGO_PKG_VERSION")),
+    );
 
     let mut builder = Client::builder()
         .use_rustls_tls()
@@ -501,5 +617,46 @@ mod tests {
             "ubuntu 24.04.iso"
         );
         assert_eq!(filename_from_url("https://example.com/"), "download");
+    }
+
+    #[test]
+    fn sanitizes_headers_filters_internal_and_percent_encodes_referer() {
+        let mut headers = HashMap::new();
+        headers.insert("X-DDM-Quality".to_string(), "1080p MP4 · Turkish".to_string());
+        headers.insert("x-ddm-media-type".to_string(), "hls".to_string());
+        headers.insert("X-Custom".to_string(), "abc\r\n·def\t123".to_string());
+        headers.insert("Invalid Header Name".to_string(), "value".to_string());
+        headers.insert("X-Only-Unicode".to_string(), "·ığşöç".to_string());
+
+        let map = build_sanitized_header_map(
+            &headers,
+            Some("sid=123; note=türkçe\r\n"),
+            Some("https://example.com/izle/türkçe-bölüm?q=1080p · HD"),
+        );
+
+        assert!(map.get("x-ddm-quality").is_none());
+        assert!(map.get("x-ddm-media-type").is_none());
+        assert!(map.get("x-only-unicode").is_none());
+        assert_eq!(map.get("x-custom").unwrap().to_str().unwrap(), "abcdef\t123");
+        assert_eq!(map.get(COOKIE).unwrap().to_str().unwrap(), "sid=123; note=trke");
+
+        let referer_val = map.get(REFERER).unwrap().to_str().unwrap();
+        assert!(referer_val.starts_with("https://example.com/izle/t%C3%BCrk%C3%A7e"));
+        assert!(referer_val.is_ascii());
+
+        let ua = sanitize_user_agent(Some("DDM\r\n · Agent"), "Fallback/1.0");
+        assert_eq!(ua.to_str().unwrap(), "DDM  Agent");
+        let ua_fallback = sanitize_user_agent(Some("·ığşöç"), "Fallback/1.0");
+        assert_eq!(ua_fallback.to_str().unwrap(), "Fallback/1.0");
+
+        let client = build_http_client(
+            None,
+            Some("DDM-UA · Türkçe\r\n"),
+            5,
+            &headers,
+            Some("cookie=ok·val\n"),
+            Some("https://example.com/sayfa/türkçe"),
+        );
+        assert!(client.is_ok(), "build_http_client must not fail on dirty headers");
     }
 }

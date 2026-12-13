@@ -1,10 +1,11 @@
 //! Recursive web spider (IDM-style Site Grabber) using `reqwest` and `scraper`.
 
+use crate::engine::http_client::{build_sanitized_header_map, sanitize_user_agent};
 use crate::error::{DdmError, DdmResult};
 use crate::models::NewDownloadRequest;
 use futures::stream::{self, StreamExt};
 use regex::Regex;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, COOKIE, USER_AGENT};
+use reqwest::header::USER_AGENT;
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -415,33 +416,14 @@ fn reached_max_files(config: &GrabberConfig, stats: &GrabberStats) -> bool {
 }
 
 fn build_http_client(config: &GrabberConfig) -> DdmResult<reqwest::Client> {
-    let mut header_map = HeaderMap::new();
-    for (k, v) in &config.headers {
-        let name = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
-            DdmError::InvalidInput(format!("invalid header name '{k}': {e}"))
-        })?;
-        let value = HeaderValue::from_str(v).map_err(|e| {
-            DdmError::InvalidInput(format!("invalid header value for '{k}': {e}"))
-        })?;
-        header_map.insert(name, value);
-    }
+    let mut header_map =
+        build_sanitized_header_map(&config.headers, config.cookies.as_deref(), None);
 
-    if let Some(cookies) = &config.cookies {
-        let value = HeaderValue::from_str(cookies).map_err(|e| {
-            DdmError::InvalidInput(format!("invalid cookie header value: {e}"))
-        })?;
-        header_map.insert(COOKIE, value);
-    }
-
-    let ua = config
-        .user_agent
-        .as_deref()
-        .unwrap_or("DolphinDownloadManager-Grabber/0.1");
-    header_map.insert(
-        USER_AGENT,
-        HeaderValue::from_str(ua)
-            .map_err(|e| DdmError::InvalidInput(format!("invalid user-agent: {e}")))?,
+    let ua = sanitize_user_agent(
+        config.user_agent.as_deref(),
+        "DolphinDownloadManager-Grabber/0.1",
     );
+    header_map.insert(USER_AGENT, ua);
 
     let timeout = Duration::from_secs(config.timeout_secs.max(1));
     Ok(reqwest::Client::builder()

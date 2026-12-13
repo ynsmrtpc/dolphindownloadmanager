@@ -1,5 +1,8 @@
 //! `yt-dlp` process adapter for YouTube, Vimeo, TikTok, Twitch VODs, and similar sites.
 
+use crate::engine::http_client::{
+    is_internal_header, sanitize_header_value, sanitize_referer_value,
+};
 use crate::error::{DdmError, DdmResult};
 use crate::media::find_ffmpeg;
 use serde::{Deserialize, Serialize};
@@ -256,21 +259,43 @@ pub async fn download_ytdlp_with_options(
         cmd.arg(arg);
     }
 
-    if let Some(ua) = user_agent.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ua) = user_agent
+        .map(sanitize_header_value)
+        .filter(|s| !s.is_empty())
+    {
         cmd.arg("--user-agent").arg(ua);
     }
-    if let Some(ref_val) = referer.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ref_val) = referer
+        .and_then(sanitize_referer_value)
+        .and_then(|v| v.to_str().ok().map(ToString::to_string))
+    {
         cmd.arg("--add-header").arg(format!("Referer:{ref_val}"));
     }
-    if let Some(cookie_val) = cookies.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(cookie_val) = cookies
+        .map(sanitize_header_value)
+        .filter(|s| !s.is_empty())
+    {
         cmd.arg("--add-header").arg(format!("Cookie:{cookie_val}"));
     }
     for (k, v) in headers {
-        let lower = k.trim().to_ascii_lowercase();
-        if lower.starts_with("x-ddm-") || lower == "host" || lower == "content-length" {
+        let trimmed_k = k.trim();
+        let lower = trimmed_k.to_ascii_lowercase();
+        if is_internal_header(trimmed_k) || lower == "host" || lower == "content-length" {
             continue;
         }
-        cmd.arg("--add-header").arg(format!("{}:{}", k.trim(), v.trim()));
+        if lower == "referer" {
+            if let Some(ref_val) = sanitize_referer_value(v)
+                .and_then(|hv| hv.to_str().ok().map(ToString::to_string))
+            {
+                cmd.arg("--add-header").arg(format!("Referer:{ref_val}"));
+            }
+            continue;
+        }
+        let clean_v = sanitize_header_value(v);
+        if clean_v.is_empty() && !v.trim().is_empty() {
+            continue;
+        }
+        cmd.arg("--add-header").arg(format!("{trimmed_k}:{clean_v}"));
     }
 
     // Escape `%` in output_path so yt-dlp does not interpret literal `%` characters as template tokens.

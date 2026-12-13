@@ -1398,3 +1398,246 @@ async fn k_http_non_2xx_fails_without_saving_error_body() {
     h404.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn l_sanitizes_dirty_headers_and_filters_x_ddm_on_http_and_hls() {
+    type RecordedHeaders = Vec<Vec<(String, String)>>;
+    let captured_headers: Arc<std::sync::Mutex<RecordedHeaders>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let mut routes: HashMap<String, (String, Vec<u8>)> = HashMap::new();
+    let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+    routes.insert(
+        "/video.m3u8".into(),
+        ("application/vnd.apple.mpegurl".into(), playlist.as_bytes().to_vec()),
+    );
+    routes.insert("/seg0.ts".into(), ("video/mp2t".into(), b"HLS_TS_OK".to_vec()));
+    routes.insert(
+        "/direct.bin".into(),
+        ("application/octet-stream".into(), b"HTTP_DIRECT_OK".to_vec()),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let routes = Arc::new(routes);
+    let captured_ref = Arc::clone(&captured_headers);
+
+    let server_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let routes = Arc::clone(&routes);
+            let captured = Arc::clone(&captured_ref);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut socket);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET").to_string();
+                let path = parts.next().unwrap_or("/").to_string();
+
+                let mut req_headers = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        req_headers.push((k.trim().to_string(), v.trim().to_string()));
+                    }
+                }
+                captured.lock().unwrap().push(req_headers);
+
+                let Some((ctype, body)) = routes.get(&path) else {
+                    let _ = reader
+                        .into_inner()
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    return;
+                };
+
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let sock = reader.into_inner();
+                let _ = sock.write_all(head.as_bytes()).await;
+                if method != "HEAD" {
+                    let _ = sock.write_all(body).await;
+                }
+            });
+        }
+    });
+
+    let dir = temp_test_dir("dirty_headers_http_hls");
+    let seg_temp = dir.join("temp_segments");
+    let db = fast_retry_db(&dir);
+    let mut settings = db.get_settings().unwrap();
+    settings.temp_dir = seg_temp;
+    settings.ffmpeg_path = Some(PathBuf::from("/nonexistent/ddm/missing_ffmpeg"));
+    db.save_settings(&settings).unwrap();
+
+    let engine = DownloadEngine::new(Arc::clone(&db));
+    let mut rx = engine.subscribe();
+
+    // 1. HLS download with X-DDM-Quality containing '·' and non-ASCII Referer/cookies/UA/custom headers
+    let mut hls_req = NewDownloadRequest::new(format!("{base_url}/video.m3u8"));
+    hls_req.protocol = Some(Protocol::Hls);
+    hls_req.filename = Some("turkish_stream.mp4".to_string());
+    hls_req.destination_dir = Some(dir.clone());
+    hls_req
+        .headers
+        .insert("X-DDM-Quality".into(), "1080p MP4 · Turkish".into());
+    hls_req
+        .headers
+        .insert("X-DDM-Media-Type".into(), "hls".into());
+    hls_req
+        .headers
+        .insert("X-Dirty-Header".into(), "ok-\r\nval·türkçe".into());
+    hls_req
+        .headers
+        .insert("Bad Header Name".into(), "should-skip".into());
+    hls_req.referer = Some("https://example.com/izle/1080p-türkçe · bölüm".into());
+    hls_req.cookies = Some("sid=abc123; lang=tr·TR\r\n".into());
+    hls_req.user_agent = Some("DDM-Browser/1.0 · Türkçe\n".into());
+
+    let hls_task = engine.add_download(hls_req).await.unwrap();
+    match wait_for_terminal_event(&mut rx, hls_task.id, 10).await {
+        DownloadEvent::TaskCompleted { output_path, .. } => {
+            assert_eq!(std::fs::read(&output_path).unwrap(), b"HLS_TS_OK");
+        }
+        other => panic!("expected HLS TaskCompleted despite dirty headers, got {other:?}"),
+    }
+
+    // 2. Direct HTTP download with the same dirty headers
+    let mut http_req = NewDownloadRequest::new(format!("{base_url}/direct.bin"));
+    http_req.destination_dir = Some(dir.clone());
+    http_req
+        .headers
+        .insert("X-DDM-Quality".into(), "1080p MP4 · Turkish".into());
+    http_req
+        .headers
+        .insert("x-ddm-media-type".into(), "mp4".into());
+    http_req
+        .headers
+        .insert("X-Dirty-Header".into(), "ok-\r\nval·türkçe".into());
+    http_req.referer = Some("https://example.com/izle/1080p-türkçe".into());
+    http_req.cookies = Some("sid=abc123; lang=tr·TR\r\n".into());
+    http_req.user_agent = Some("DDM-Browser/1.0 · Türkçe\n".into());
+
+    let http_task = engine.add_download(http_req).await.unwrap();
+    match wait_for_terminal_event(&mut rx, http_task.id, 10).await {
+        DownloadEvent::TaskCompleted { output_path, .. } => {
+            assert_eq!(std::fs::read(&output_path).unwrap(), b"HTTP_DIRECT_OK");
+        }
+        other => panic!("expected HTTP TaskCompleted despite dirty headers, got {other:?}"),
+    }
+
+    let recorded = captured_headers.lock().unwrap().clone();
+    assert!(recorded.len() >= 3, "expected manifest, segment, and http requests");
+    for req_hdrs in recorded.iter() {
+        for (k, _) in req_hdrs {
+            assert!(
+                !k.to_ascii_lowercase().starts_with("x-ddm-"),
+                "internal header '{k}' must NEVER be sent over the wire"
+            );
+        }
+        assert!(
+            req_hdrs
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("x-dirty-header") && v == "ok-valtrke"),
+            "expected sanitized x-dirty-header in {req_hdrs:?}"
+        );
+        assert!(
+            req_hdrs.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("referer")
+                    && v.starts_with("https://example.com/izle/1080p-t%C3%BCrk%C3%A7e")
+            }),
+            "expected percent-encoded referer in {req_hdrs:?}"
+        );
+        assert!(
+            req_hdrs
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("cookie") && v == "sid=abc123; lang=trTR"),
+            "expected sanitized cookie in {req_hdrs:?}"
+        );
+        assert!(
+            req_hdrs
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("user-agent") && v == "DDM-Browser/1.0  Trke"),
+            "expected sanitized user-agent in {req_hdrs:?}"
+        );
+    }
+
+    engine.shutdown().await;
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn m_background_queue_scheduler_does_not_pause_active_main_queue_download() {
+    struct EngineAdapter(Arc<DownloadEngine>);
+
+    #[async_trait::async_trait]
+    impl ddm_core::queue::QueueExecutor for EngineAdapter {
+        async fn start_task(&self, task_id: Uuid) -> ddm_core::DdmResult<()> {
+            self.0.start_download(task_id).await
+        }
+        async fn pause_task(&self, task_id: Uuid) -> ddm_core::DdmResult<()> {
+            self.0.pause_download(task_id).await
+        }
+        async fn is_task_active(&self, task_id: Uuid) -> bool {
+            self.0.is_task_active(task_id).await
+        }
+    }
+
+    let dir = temp_test_dir("scheduler_no_autopause_main");
+    let db = fast_retry_db(&dir);
+    let engine = Arc::new(DownloadEngine::new(Arc::clone(&db)));
+    let scheduler = Arc::new(
+        ddm_core::queue::QueueScheduler::new(
+            (*db).clone(),
+            Arc::new(EngineAdapter(Arc::clone(&engine))),
+        )
+        .with_tick_interval(Duration::from_millis(50)),
+    );
+    let sched_cancel = tokio_util::sync::CancellationToken::new();
+    let sched_handle = scheduler.clone().spawn(sched_cancel.clone());
+
+    let (payload, expected_hash) = deterministic_payload(64 * 1024);
+    let payload_expected = Arc::clone(&payload);
+    let mut cfg = MockServerConfig::new(payload, "\"slow-main\"");
+    cfg.chunk_delay = Some(Duration::from_millis(80));
+    let (base_url, server_handle) = spawn_mock_server(Arc::new(cfg)).await;
+
+    let mut rx = engine.subscribe();
+    let mut req = NewDownloadRequest::new(format!("{base_url}/slow.bin"));
+    req.destination_dir = Some(dir.clone());
+    req.queue_id = Some("main".to_string());
+    req.max_segments = Some(1);
+    req.expected_checksum = Some(expected_hash);
+    req.checksum_algo = Some(ChecksumAlgo::Sha256);
+    let task = engine.add_download(req).await.unwrap();
+
+    // Wait for completion; during ~300ms download the scheduler ticks ~6 times and must NOT pause it.
+    match wait_for_terminal_event(&mut rx, task.id, 10).await {
+        DownloadEvent::TaskCompleted { output_path, .. } => {
+            assert_eq!(std::fs::read(&output_path).unwrap(), *payload_expected);
+        }
+        other => panic!("expected TaskCompleted without scheduler pause, got {other:?}"),
+    }
+
+    sched_cancel.cancel();
+    let _ = sched_handle.await;
+    engine.shutdown().await;
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

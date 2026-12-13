@@ -1069,8 +1069,11 @@ async fn attempt_download_resource(
 
 pub(crate) fn build_http_client(config: &HlsRequestConfig) -> DdmResult<reqwest::Client> {
     let mut builder = reqwest::Client::builder().connect_timeout(config.timeout);
-    if let Some(ua) = &config.user_agent {
-        builder = builder.user_agent(ua.clone());
+    if let Some(ua) = config.user_agent.as_deref().filter(|s| !s.trim().is_empty()) {
+        builder = builder.user_agent(crate::engine::http_client::sanitize_user_agent(
+            Some(ua),
+            concat!("DolphinDownloadManager/", env!("CARGO_PKG_VERSION")),
+        ));
     }
     Ok(builder.build()?)
 }
@@ -1079,14 +1082,13 @@ pub(crate) fn apply_request_headers(
     mut req: reqwest::RequestBuilder,
     config: &HlsRequestConfig,
 ) -> reqwest::RequestBuilder {
-    for (k, v) in &config.headers {
-        req = req.header(k, v);
-    }
-    if let Some(cookies) = &config.cookies {
-        req = req.header(reqwest::header::COOKIE, cookies);
-    }
-    if let Some(referer) = &config.referer {
-        req = req.header(reqwest::header::REFERER, referer);
+    let header_map = crate::engine::http_client::build_sanitized_header_map(
+        &config.headers,
+        config.cookies.as_deref(),
+        config.referer.as_deref(),
+    );
+    for (name, value) in &header_map {
+        req = req.header(name, value);
     }
     req
 }

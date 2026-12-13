@@ -6,7 +6,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum DdmError {
     /// HTTP or transport-level network failure.
-    #[error("network error: {0}")]
+    #[error("network error: {}", format_reqwest_error(.0))]
     Network(#[from] reqwest::Error),
 
     /// Filesystem or OS I/O error.
@@ -88,3 +88,40 @@ pub enum DdmError {
 
 /// Convenience result alias using [`DdmError`].
 pub type DdmResult<T> = std::result::Result<T, DdmError>;
+
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    use std::error::Error as _;
+
+    let mut msg = err.to_string();
+    let mut current = err.source();
+    while let Some(source) = current {
+        let src_str = source.to_string();
+        if !src_str.is_empty() && !msg.contains(&src_str) {
+            msg.push_str(": ");
+            msg.push_str(&src_str);
+        }
+        current = source.source();
+    }
+    msg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_error_formats_source_chain() {
+        let reqwest_err = reqwest::Client::builder()
+            .user_agent("bad\nua")
+            .build()
+            .unwrap_err();
+        let ddm_err = DdmError::from(reqwest_err);
+        let msg = ddm_err.to_string();
+        assert!(msg.starts_with("network error: "), "got: {msg}");
+        assert!(msg.contains("builder error"), "got: {msg}");
+        assert!(
+            msg.len() > "network error: builder error".len(),
+            "expected source chain detail in error message, got: {msg}"
+        );
+    }
+}

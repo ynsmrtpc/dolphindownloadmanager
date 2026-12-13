@@ -480,6 +480,75 @@ async fn scheduler_periodic_sync_policy() {
     assert_eq!(executor.started().await, vec![t.id]);
 }
 
+#[tokio::test]
+async fn scheduler_does_not_pause_manual_downloads_in_unscheduled_or_closed_queues() {
+    let db = Database::in_memory().expect("db");
+    let qm = QueueManager::new(db.clone());
+    qm.create_queue(
+        "scheduled-q",
+        "Scheduled Queue",
+        2,
+        None,
+        QueueSchedule {
+            enabled: true,
+            start_time: NaiveTime::from_hms_opt(2, 0, 0),
+            stop_time: NaiveTime::from_hms_opt(4, 0, 0),
+            days_of_week: vec![1, 2, 3, 4, 5, 6, 7],
+            start_on_launch: false,
+        },
+        PostAction::None,
+    )
+    .expect("create scheduled-q");
+
+    // 1. Manually active task in unscheduled default "main" queue must NEVER be paused on ticks.
+    let main_task = make_task(
+        "https://www.youtube.com/watch?v=GeBhF12-IOM",
+        "video.mp4",
+        "main",
+        DownloadStatus::Downloading,
+    );
+    db.insert_download(&main_task).unwrap();
+
+    // 2. Manually started task in a scheduled queue outside its window (when queue wasn't running)
+    // must NOT be paused immediately either.
+    let sched_manual_task = make_task(
+        "https://example.com/manual.zip",
+        "manual.zip",
+        "scheduled-q",
+        DownloadStatus::Downloading,
+    );
+    db.insert_download(&sched_manual_task).unwrap();
+
+    let executor = Arc::new(MockExecutor::new(db.clone()));
+    executor.start_task(main_task.id).await.unwrap();
+    executor.start_task(sched_manual_task.id).await.unwrap();
+
+    let scheduler = QueueScheduler::new(db.clone(), executor.clone());
+    let outside_window = Local.with_ymd_and_hms(2026, 12, 14, 15, 0, 0).unwrap();
+
+    for _ in 0..3 {
+        let reports = scheduler.tick_at(outside_window).await.unwrap();
+        assert!(
+            reports.iter().all(|r| r.paused_tasks.is_empty()),
+            "scheduler must not pause manually active tasks: {reports:?}"
+        );
+    }
+    assert!(executor.paused().await.is_empty());
+
+    // 3. Explicit stop_queue("main") pauses active tasks once, and subsequent manual resume stays running.
+    scheduler.stop_queue("main").await.unwrap();
+    assert_eq!(executor.paused().await, vec![main_task.id]);
+
+    executor.start_task(main_task.id).await.unwrap();
+    let reports_after = scheduler.tick_at(outside_window).await.unwrap();
+    assert!(reports_after
+        .iter()
+        .find(|r| r.queue_id == "main")
+        .unwrap()
+        .paused_tasks
+        .is_empty());
+}
+
 // =============================================================================
 // SiteGrabber Mock HTTP Server Integration Tests
 // =============================================================================

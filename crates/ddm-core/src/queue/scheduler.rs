@@ -65,6 +65,7 @@ pub struct QueueTickReport {
 struct SchedulerState {
     manually_started: HashSet<String>,
     manually_stopped: HashSet<String>,
+    pending_manual_stop: HashSet<String>,
     active_queues: HashSet<String>,
     paused_by_scheduler: HashSet<Uuid>,
     completed_post_action_fired: HashSet<String>,
@@ -208,6 +209,7 @@ impl QueueScheduler {
         {
             let mut state = self.state.lock().await;
             state.manually_stopped.remove(queue_id);
+            state.pending_manual_stop.remove(queue_id);
             state.manually_started.insert(queue_id.to_string());
         }
 
@@ -229,6 +231,7 @@ impl QueueScheduler {
             let mut state = self.state.lock().await;
             state.manually_started.remove(queue_id);
             state.manually_stopped.insert(queue_id.to_string());
+            state.pending_manual_stop.insert(queue_id.to_string());
         }
 
         self.tick_at(Local::now()).await?;
@@ -320,7 +323,7 @@ impl QueueScheduler {
         let mut tasks = self.db.list_downloads(None, None, Some(&queue.id))?;
         tasks.reverse();
 
-        let (should_be_active, policy, prev_active) = {
+        let (should_be_active, _policy, prev_active, should_pause_active) = {
             let mut state = self.state.lock().await;
             let policy = state
                 .policies
@@ -370,6 +373,7 @@ impl QueueScheduler {
 
             let is_manually_stopped = state.manually_stopped.contains(&queue.id);
             let is_manually_started = state.manually_started.contains(&queue.id);
+            let stop_requested = state.pending_manual_stop.remove(&queue.id);
 
             let active = if is_manually_stopped {
                 false
@@ -378,7 +382,15 @@ impl QueueScheduler {
             };
 
             let prev_active = state.active_queues.contains(&queue.id);
-            (active, policy, prev_active)
+            // Only auto-pause when a scheduled queue closes its active window (or on explicit stop_queue),
+            // never pause manually started/resumed tasks in an unscheduled queue like "main".
+            let should_pause_for_window = queue.schedule.enabled
+                && !in_window
+                && policy.auto_pause_outside_window
+                && (prev_in_window || prev_active);
+            let should_pause_active = stop_requested || should_pause_for_window;
+
+            (active, policy, prev_active, should_pause_active)
         };
 
         let mut active_task_ids = Vec::new();
@@ -438,10 +450,7 @@ impl QueueScheduler {
                     }
                 }
             }
-        } else if policy.auto_pause_outside_window || {
-            let state = self.state.lock().await;
-            state.manually_stopped.contains(&queue.id)
-        } {
+        } else if should_pause_active {
             for task_id in &active_task_ids {
                 match self.executor.pause_task(*task_id).await {
                     Ok(()) => {
