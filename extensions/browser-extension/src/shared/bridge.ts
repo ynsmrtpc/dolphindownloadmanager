@@ -128,6 +128,24 @@ function parseStatusSnapshot(json?: RawBridgeJson): DdmStatusSnapshot {
   };
 }
 
+function normalizeDownloadPayload(payload: DownloadPayload): DownloadPayload {
+  const mediaType = payload.media_type;
+  let filename = payload.filename;
+  if (
+    filename &&
+    (mediaType === 'hls' || mediaType === 'dash') &&
+    /\.(?:txt|m3u8|m3u|mpd)$/i.test(filename)
+  ) {
+    filename = filename.replace(/\.(?:txt|m3u8|m3u|mpd)$/i, '.mp4');
+  }
+  return {
+    ...payload,
+    filename,
+    audio_url: payload.audio_url?.trim() || undefined,
+    media_type: mediaType,
+  };
+}
+
 export class DolphinBridge {
   constructor(private httpPort: number = DEFAULT_HTTP_BRIDGE_PORT) {}
 
@@ -219,24 +237,26 @@ export class DolphinBridge {
   }
 
   async addDownload(payload: DownloadPayload): Promise<BridgeResponse<RawBridgeJson | undefined>> {
+    const normalized = normalizeDownloadPayload(payload);
     return this.request(
-      { type: 'add_download', payload },
+      { type: 'add_download', payload: normalized },
       '/api/v1/download',
       {
         method: 'POST',
-        body: JSON.stringify(payload),
+        body: JSON.stringify(normalized),
       },
       (json) => json
     );
   }
 
   async addBatch(items: DownloadPayload[]): Promise<BridgeResponse<RawBridgeJson | undefined>> {
+    const normalized = items.map(normalizeDownloadPayload);
     return this.request(
-      { type: 'add_batch', payload: { items } },
+      { type: 'add_batch', payload: { items: normalized } },
       '/api/v1/batch',
       {
         method: 'POST',
-        body: JSON.stringify({ items }),
+        body: JSON.stringify({ items: normalized }),
       },
       (json) => json
     );

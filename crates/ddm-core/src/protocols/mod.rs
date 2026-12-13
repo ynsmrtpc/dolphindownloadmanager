@@ -3,6 +3,7 @@
 pub mod dash;
 pub mod ftp;
 pub mod hls;
+pub mod ytdlp;
 
 use crate::models::Protocol;
 use serde::{Deserialize, Serialize};
@@ -109,13 +110,11 @@ pub fn detect_protocol(url: &str, content_type: Option<&str>) -> Protocol {
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        match mime.as_str() {
-            "application/vnd.apple.mpegurl"
-            | "application/x-mpegurl"
-            | "audio/mpegurl"
-            | "audio/x-mpegurl" => return Protocol::Hls,
-            "application/dash+xml" => return Protocol::Dash,
-            _ => {}
+        if mime.contains("mpegurl") {
+            return Protocol::Hls;
+        }
+        if mime.contains("dash+xml") {
+            return Protocol::Dash;
         }
     }
 

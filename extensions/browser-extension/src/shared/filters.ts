@@ -237,15 +237,34 @@ export function sanitizeFilename(rawTitle: string, maxLength = 120): string {
   return cleaned.slice(0, maxLength).replace(/[\s.]+$/g, '');
 }
 
-function isGenericFilename(filename: string): boolean {
+export function isGenericFilename(filename: string): boolean {
   const noExt = filename.replace(/\.[^./\\]+$/, '').trim().toLowerCase();
   if (!noExt) return true;
   if (GENERIC_FILENAMES.has(noExt)) return true;
+  if (
+    /^(?:sublist|chunklist|playlist|index|manifest|master|video|audio|stream)(?:[-_][a-z0-9]+)*$/i.test(
+      noExt
+    )
+  ) {
+    return true;
+  }
   // Purely numeric IDs or long hex/UUID tokens
   if (/^\d{4,}$/.test(noExt)) return true;
   if (/^[0-9a-f]{24,}$/i.test(noExt)) return true;
   if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(noExt)) return true;
   return false;
+}
+
+export function ensureMp4Extension(filename: string): string {
+  const trimmed = filename.trim();
+  if (!trimmed) return 'video.mp4';
+  if (/\.(?:txt|m3u8|m3u|mpd)$/i.test(trimmed)) {
+    return trimmed.replace(/\.(?:txt|m3u8|m3u|mpd)$/i, '.mp4');
+  }
+  if (!extractExtensionFromPath(trimmed)) {
+    return `${trimmed}.mp4`;
+  }
+  return trimmed;
 }
 
 function shortQualityTag(quality?: string): string | undefined {
@@ -684,13 +703,15 @@ export function classifyMediaRequest(
 
   if (ext === 'm3u8' || isHlsMime || isHlsHint) {
     const quality = extractQualityHint(url, opts.filenameHint) ?? 'Stream';
-    const filename = buildMediaFilename({
-      pageTitle: opts.pageTitle,
-      filenameHint: opts.filenameHint,
-      url,
-      fallbackExt: 'm3u8',
-      quality,
-    });
+    const filename = ensureMp4Extension(
+      buildMediaFilename({
+        pageTitle: opts.pageTitle,
+        filenameHint: opts.filenameHint,
+        url,
+        fallbackExt: 'mp4',
+        quality,
+      })
+    );
     return {
       url,
       format: 'HLS',
@@ -709,13 +730,15 @@ export function classifyMediaRequest(
 
   if (ext === 'mpd' || mime === 'application/dash+xml' || isDashHint) {
     const quality = extractQualityHint(url, opts.filenameHint) ?? 'Stream';
-    const filename = buildMediaFilename({
-      pageTitle: opts.pageTitle,
-      filenameHint: opts.filenameHint,
-      url,
-      fallbackExt: 'mpd',
-      quality,
-    });
+    const filename = ensureMp4Extension(
+      buildMediaFilename({
+        pageTitle: opts.pageTitle,
+        filenameHint: opts.filenameHint,
+        url,
+        fallbackExt: 'mp4',
+        quality,
+      })
+    );
     return {
       url,
       format: 'DASH',
@@ -891,15 +914,28 @@ export function deduplicateMediaList(
   incoming: DetectedMedia,
   maxItems = 50
 ): DetectedMedia[] {
-  const index = existing.findIndex((item) => item.canonicalUrl === incoming.canonicalUrl);
+  const incomingAudioKey = incoming.audioUrl ? normalizeUrlForDedup(incoming.audioUrl) : '';
+  const index = existing.findIndex((item) => {
+    if (item.canonicalUrl !== incoming.canonicalUrl) return false;
+    const itemAudioKey = item.audioUrl ? normalizeUrlForDedup(item.audioUrl) : '';
+    if (itemAudioKey !== incomingAudioKey) return false;
+    if (item.mediaType === 'ytdlp' || incoming.mediaType === 'ytdlp') {
+      return item.mediaType === incoming.mediaType && item.quality === incoming.quality;
+    }
+    return true;
+  });
   let next: DetectedMedia[];
 
   if (index >= 0) {
     const prev = existing[index]!;
-    const bestSize =
-      prev.sizeBytes !== undefined && incoming.sizeBytes !== undefined
-        ? Math.max(prev.sizeBytes, incoming.sizeBytes)
-        : incoming.sizeBytes ?? prev.sizeBytes;
+    const prevSize = prev.sizeBytes;
+    const incSize = incoming.sizeBytes;
+    const useIncomingSize =
+      incSize !== undefined && (prevSize === undefined || incSize >= prevSize);
+    const bestSize = useIncomingSize ? incSize : prevSize;
+    const isEstimatedSize = useIncomingSize
+      ? incoming.isEstimatedSize
+      : prev.isEstimatedSize;
 
     const mergedHeaders =
       prev.requestHeaders || incoming.requestHeaders
@@ -915,8 +951,16 @@ export function deduplicateMediaList(
       ...prev,
       ...incoming,
       filename: mergedFilename,
+      displayLabel: incoming.displayLabel ?? prev.displayLabel,
       sizeBytes: bestSize,
+      isEstimatedSize,
       quality: incoming.quality ?? prev.quality,
+      resolution: incoming.resolution ?? prev.resolution,
+      bandwidth: incoming.bandwidth ?? prev.bandwidth,
+      durationSeconds: incoming.durationSeconds ?? prev.durationSeconds,
+      audioUrl: incoming.audioUrl ?? prev.audioUrl,
+      audioLabel: incoming.audioLabel ?? prev.audioLabel,
+      parentMasterUrl: incoming.parentMasterUrl ?? prev.parentMasterUrl,
       contentType: incoming.contentType ?? prev.contentType,
       referer: incoming.referer ?? prev.referer,
       pageTitle: incoming.pageTitle ?? prev.pageTitle,
@@ -935,6 +979,20 @@ export function deduplicateMediaList(
     return cleaned.slice(0, maxItems);
   }
   return cleaned;
+}
+
+export function formatDuration(seconds?: number): string | undefined {
+  if (seconds === undefined || !Number.isFinite(seconds) || seconds <= 0) {
+    return undefined;
+  }
+  const total = Math.round(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${m}:${String(s).padStart(2, '0')}`;
 }
 
 export function formatBytes(bytes?: number): string {

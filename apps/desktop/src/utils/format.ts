@@ -98,6 +98,8 @@ export function buildDefaultRequest(
 ): NewDownloadRequest {
   return {
     url,
+    protocol: null,
+    audio_url: null,
     filename: null,
     destination_dir: null,
     category_id: null,

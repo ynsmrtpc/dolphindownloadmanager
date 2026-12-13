@@ -1,4 +1,4 @@
-import { formatBytes, formatSpeed } from '../shared/filters';
+import { formatBytes, formatDuration, formatSpeed } from '../shared/filters';
 import {
   BridgeResponse,
   BypassKey,
@@ -144,11 +144,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
       const badge = document.createElement('span');
       badge.className = `format-badge fmt-${item.format.toLowerCase()}`;
-      badge.textContent = item.format;
+      badge.textContent = item.resolution || item.format;
 
       const name = document.createElement('span');
       name.className = 'media-name';
-      name.textContent = item.filename;
+      name.textContent = item.displayLabel || item.filename;
       name.title = item.url;
 
       top.append(badge, name);
@@ -156,8 +156,19 @@ document.addEventListener('DOMContentLoaded', () => {
       const meta = document.createElement('div');
       meta.className = 'media-meta';
       const metaParts: string[] = [];
-      if (item.quality) metaParts.push(item.quality);
-      metaParts.push(formatBytes(item.sizeBytes));
+      if (item.mediaType === 'ytdlp') {
+        metaParts.push(item.filename);
+      } else if (item.quality) {
+        metaParts.push(item.quality);
+      }
+      const durationStr = formatDuration(item.durationSeconds);
+      if (durationStr) metaParts.push(durationStr);
+      if (item.sizeBytes !== undefined && item.sizeBytes > 0) {
+        const sizeStr = formatBytes(item.sizeBytes);
+        metaParts.push(item.isEstimatedSize ? `~${sizeStr}` : sizeStr);
+      } else if (!durationStr && item.mediaType !== 'ytdlp') {
+        metaParts.push('Stream');
+      }
       meta.textContent = metaParts.join(' • ');
 
       info.append(top, meta);

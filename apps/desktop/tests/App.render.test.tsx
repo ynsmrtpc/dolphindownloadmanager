@@ -286,6 +286,50 @@ describe("Dolphin Download Manager UI render checks", () => {
 
     const htmlLoading = renderToString(<StandaloneFileInfoWindow token="pending" />);
     expect(htmlLoading).toContain("İndirme bilgileri hazırlanıyor");
+
+    const htmlDualAudio = renderToString(
+      <StandaloneFileInfoWindow
+        token="dual-audio"
+        initialPayload={{
+          url: "https://cdn.example.com/sublist_2.txt",
+          audio_url: "https://cdn.example.com/sublist_aud1.txt",
+          filename: "sublist_2.txt",
+          referer: "https://example.com/embed",
+          user_agent: "Mozilla/5.0",
+          cookies: null,
+          headers: {},
+          media_type: "hls",
+          quality: "1080p",
+          show_dialog: true,
+          page_title: "Sample Film",
+        }}
+      />,
+    );
+    expect(htmlDualAudio).toContain("sublist_2.mp4");
+    expect(htmlDualAudio).toContain("HLS + Ses");
+    expect(htmlDualAudio).toContain("Ayrı ses akışı tespit edildi");
+
+    const htmlYtdlp = renderToString(
+      <StandaloneFileInfoWindow
+        token="yt-dlp"
+        initialPayload={{
+          url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+          filename: "Sample Video (1080p).mp4",
+          referer: "https://www.youtube.com/",
+          user_agent: "Mozilla/5.0",
+          cookies: null,
+          headers: {},
+          media_type: "ytdlp",
+          quality: "1080p",
+          show_dialog: true,
+          page_title: "Sample Video",
+        }}
+      />,
+    );
+    expect(htmlYtdlp).toContain("Sample Video (1080p).mp4");
+    expect(htmlYtdlp).toContain("YT-DLP");
+    expect(htmlYtdlp).toContain("1080p");
+    expect(htmlYtdlp).toContain("yt-dlp + FFmpeg");
   });
 
   it("renders StandaloneProgressWindow cleanly for downloading and completed tasks", async () => {

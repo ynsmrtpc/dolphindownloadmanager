@@ -1070,3 +1070,331 @@ async fn i_hls_fallback_raw_concat_and_dash_and_ftp_through_engine() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[tokio::test]
+async fn j_disguised_txt_hls_dual_audio_and_extm3u_sniffing() {
+    // 1. Disguised .txt HLS video + .txt HLS audio (`audio_url`) + disguised .jpg/.txt segments
+    {
+        let dir = temp_test_dir("hls_dual_txt");
+        let seg_temp = dir.join("temp_segments");
+        let db = fast_retry_db(&dir);
+        let mut settings = db.get_settings().unwrap();
+        settings.temp_dir = seg_temp.clone();
+        db.save_settings(&settings).unwrap();
+
+        let mut routes = HashMap::new();
+        let video_pl = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:0.5,\nv0.jpg\n#EXTINF:0.5,\nv1.png\n#EXT-X-ENDLIST\n";
+        let audio_pl = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:0.5,\na0.txt\n#EXTINF:0.5,\na1.html\n#EXT-X-ENDLIST\n";
+
+        routes.insert(
+            "/sublist_2.txt".into(),
+            ("text/plain".into(), video_pl.as_bytes().to_vec()),
+        );
+        routes.insert(
+            "/sublist_aud1.txt".into(),
+            ("text/plain".into(), audio_pl.as_bytes().to_vec()),
+        );
+
+        let has_ffmpeg = if let Some(ffmpeg) = find_ffmpeg(None) {
+            for (idx, route) in ["/v0.jpg", "/v1.png"].iter().enumerate() {
+                let ts_path = dir.join(format!("vid_{idx}.ts"));
+                let out = tokio::process::Command::new(&ffmpeg)
+                    .args([
+                        "-y",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "color=c=red:s=160x120:d=0.5",
+                        "-c:v",
+                        "mpeg2video",
+                        ts_path.to_str().unwrap(),
+                    ])
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(out.status.success());
+                routes.insert((*route).into(), ("image/jpeg".into(), std::fs::read(&ts_path).unwrap()));
+                let _ = std::fs::remove_file(&ts_path);
+            }
+            for (idx, route) in ["/a0.txt", "/a1.html"].iter().enumerate() {
+                let ts_path = dir.join(format!("aud_{idx}.ts"));
+                let out = tokio::process::Command::new(&ffmpeg)
+                    .args([
+                        "-y",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "sine=frequency=520:duration=0.5",
+                        "-c:a",
+                        "aac",
+                        ts_path.to_str().unwrap(),
+                    ])
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(out.status.success());
+                routes.insert((*route).into(), ("text/plain".into(), std::fs::read(&ts_path).unwrap()));
+                let _ = std::fs::remove_file(&ts_path);
+            }
+            true
+        } else {
+            routes.insert("/v0.jpg".into(), ("image/jpeg".into(), b"VID0|".to_vec()));
+            routes.insert("/v1.png".into(), ("image/png".into(), b"VID1".to_vec()));
+            routes.insert("/a0.txt".into(), ("text/plain".into(), b"AUD0|".to_vec()));
+            routes.insert("/a1.html".into(), ("text/html".into(), b"AUD1".to_vec()));
+            false
+        };
+
+        let (base_url, server_handle) = spawn_route_http_server(routes).await;
+        let engine = DownloadEngine::new(Arc::clone(&db));
+        let mut rx = engine.subscribe();
+
+        let mut req = NewDownloadRequest::new(format!("{base_url}/sublist_2.txt"));
+        req.protocol = Some(Protocol::Hls);
+        req.audio_url = Some(format!("{base_url}/sublist_aud1.txt"));
+        req.filename = Some("sublist_2.txt".to_string());
+        req.destination_dir = Some(dir.clone());
+
+        let task = engine.add_download(req).await.unwrap();
+        assert_eq!(task.protocol, Protocol::Hls);
+        assert_eq!(task.filename, "sublist_2.mp4");
+        assert_eq!(
+            task.audio_url.as_deref(),
+            Some(format!("{base_url}/sublist_aud1.txt").as_str())
+        );
+
+        let (output_path, total_bytes) = match wait_for_terminal_event(&mut rx, task.id, 15).await {
+            DownloadEvent::TaskCompleted {
+                output_path,
+                total_bytes,
+                ..
+            } => (output_path, total_bytes),
+            other => panic!("expected TaskCompleted for dual HLS, got {other:?}"),
+        };
+
+        assert_eq!(output_path, dir.join("sublist_2.mp4"));
+        assert!(output_path.exists());
+        assert!(total_bytes > 0);
+
+        if has_ffmpeg {
+            let final_bytes = std::fs::read(&output_path).unwrap();
+            assert!(final_bytes.windows(4).any(|w| w == b"ftyp"));
+
+            // Verify both video and audio streams are present in the final muxed MP4
+            let ffmpeg = find_ffmpeg(None).unwrap();
+            let ffprobe = ffmpeg.with_file_name(if cfg!(windows) {
+                "ffprobe.exe"
+            } else {
+                "ffprobe"
+            });
+            if ffprobe.is_file() {
+                let probe_out = tokio::process::Command::new(&ffprobe)
+                    .args([
+                        "-v",
+                        "error",
+                        "-show_entries",
+                        "stream=codec_type",
+                        "-of",
+                        "csv=p=0",
+                        output_path.to_str().unwrap(),
+                    ])
+                    .output()
+                    .await
+                    .unwrap();
+                let streams = String::from_utf8_lossy(&probe_out.stdout);
+                assert!(
+                    streams.contains("video") && streams.contains("audio"),
+                    "expected both video and audio streams in muxed MP4, got: {streams}"
+                );
+            }
+        }
+
+        engine.shutdown().await;
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 2. HTTP -> HLS auto-upgrade via #EXTM3U sniffing on a .txt URL without explicit protocol
+    {
+        let dir = temp_test_dir("hls_sniff_txt");
+        let seg_temp = dir.join("temp_segments");
+        let db = fast_retry_db(&dir);
+        let mut settings = db.get_settings().unwrap();
+        settings.temp_dir = seg_temp;
+        settings.ffmpeg_path = Some(PathBuf::from("/nonexistent/ddm/missing_ffmpeg"));
+        db.save_settings(&settings).unwrap();
+
+        let mut routes = HashMap::new();
+        let media = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\nchunk.jpg\n#EXT-X-ENDLIST\n";
+        routes.insert(
+            "/playlist.txt".into(),
+            ("text/plain".into(), media.as_bytes().to_vec()),
+        );
+        routes.insert("/chunk.jpg".into(), ("image/jpeg".into(), b"RAW_TS_PAYLOAD".to_vec()));
+
+        let (base_url, server_handle) = spawn_route_http_server(routes).await;
+        let engine = DownloadEngine::new(Arc::clone(&db));
+        let mut rx = engine.subscribe();
+
+        let mut req = NewDownloadRequest::new(format!("{base_url}/playlist.txt"));
+        req.destination_dir = Some(dir.clone());
+        let task = engine.add_download(req).await.unwrap();
+        assert_eq!(task.protocol, Protocol::Http);
+
+        match wait_for_terminal_event(&mut rx, task.id, 10).await {
+            DownloadEvent::TaskCompleted { output_path, .. } => {
+                assert_eq!(output_path, dir.join("playlist.mp4"));
+                assert_eq!(std::fs::read(&output_path).unwrap(), b"RAW_TS_PAYLOAD");
+            }
+            other => panic!("expected TaskCompleted after #EXTM3U sniff, got {other:?}"),
+        }
+
+        let upgraded = db.get_download(task.id).unwrap().unwrap();
+        assert_eq!(upgraded.protocol, Protocol::Hls);
+
+        engine.shutdown().await;
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 3. Master HLS playlist with #EXT-X-MEDIA:TYPE=AUDIO matching variant's AUDIO group (Case B)
+    {
+        let dir = temp_test_dir("hls_master_audio_group");
+        let seg_temp = dir.join("temp_segments");
+        let db = fast_retry_db(&dir);
+        let mut settings = db.get_settings().unwrap();
+        settings.temp_dir = seg_temp;
+        db.save_settings(&settings).unwrap();
+
+        let mut routes = HashMap::new();
+        let master = "#EXTM3U\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Turkish\",LANGUAGE=\"tr\",DEFAULT=YES,AUTOSELECT=YES,URI=\"aud_tr.txt\"\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=160x120,AUDIO=\"aud\"\n\
+            vid_720.txt\n";
+        let vid_pl = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:0.5,\nv.ts\n#EXT-X-ENDLIST\n";
+        let aud_pl = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:0.5,\na.ts\n#EXT-X-ENDLIST\n";
+        routes.insert(
+            "/master.m3u8".into(),
+            ("application/vnd.apple.mpegurl".into(), master.as_bytes().to_vec()),
+        );
+        routes.insert("/vid_720.txt".into(), ("text/plain".into(), vid_pl.as_bytes().to_vec()));
+        routes.insert("/aud_tr.txt".into(), ("text/plain".into(), aud_pl.as_bytes().to_vec()));
+
+        let has_ffmpeg = if let Some(ffmpeg) = find_ffmpeg(None) {
+            let v_ts = dir.join("v_src.ts");
+            let a_ts = dir.join("a_src.ts");
+            let v_out = tokio::process::Command::new(&ffmpeg)
+                .args(["-y", "-f", "lavfi", "-i", "color=c=green:s=160x120:d=0.5", "-c:v", "mpeg2video", v_ts.to_str().unwrap()])
+                .output()
+                .await
+                .unwrap();
+            assert!(v_out.status.success());
+            let a_out = tokio::process::Command::new(&ffmpeg)
+                .args(["-y", "-f", "lavfi", "-i", "sine=frequency=330:duration=0.5", "-c:a", "aac", a_ts.to_str().unwrap()])
+                .output()
+                .await
+                .unwrap();
+            assert!(a_out.status.success());
+            routes.insert("/v.ts".into(), ("video/mp2t".into(), std::fs::read(&v_ts).unwrap()));
+            routes.insert("/a.ts".into(), ("video/mp2t".into(), std::fs::read(&a_ts).unwrap()));
+            let _ = std::fs::remove_file(&v_ts);
+            let _ = std::fs::remove_file(&a_ts);
+            true
+        } else {
+            routes.insert("/v.ts".into(), ("video/mp2t".into(), b"VIDEO_ONLY".to_vec()));
+            routes.insert("/a.ts".into(), ("video/mp2t".into(), b"AUDIO_ONLY".to_vec()));
+            false
+        };
+
+        let (base_url, server_handle) = spawn_route_http_server(routes).await;
+        let engine = DownloadEngine::new(Arc::clone(&db));
+        let mut rx = engine.subscribe();
+
+        let mut req = NewDownloadRequest::new(format!("{base_url}/master.m3u8"));
+        req.destination_dir = Some(dir.clone());
+        let task = engine.add_download(req).await.unwrap();
+
+        match wait_for_terminal_event(&mut rx, task.id, 15).await {
+            DownloadEvent::TaskCompleted { output_path, .. } => {
+                assert_eq!(output_path, dir.join("master.mp4"));
+                if has_ffmpeg {
+                    let ffmpeg = find_ffmpeg(None).unwrap();
+                    let ffprobe = ffmpeg.with_file_name(if cfg!(windows) {
+                        "ffprobe.exe"
+                    } else {
+                        "ffprobe"
+                    });
+                    if ffprobe.is_file() {
+                        let probe_out = tokio::process::Command::new(&ffprobe)
+                            .args([
+                                "-v",
+                                "error",
+                                "-show_entries",
+                                "stream=codec_type",
+                                "-of",
+                                "csv=p=0",
+                                output_path.to_str().unwrap(),
+                            ])
+                            .output()
+                            .await
+                            .unwrap();
+                        let streams = String::from_utf8_lossy(&probe_out.stdout);
+                        assert!(
+                            streams.contains("video") && streams.contains("audio"),
+                            "expected both video and audio streams from master audio_group, got: {streams}"
+                        );
+                    }
+                }
+            }
+            other => panic!("expected TaskCompleted for master audio_group, got {other:?}"),
+        }
+
+        engine.shutdown().await;
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test]
+async fn k_http_non_2xx_fails_without_saving_error_body() {
+    let dir = temp_test_dir("http_non_2xx");
+    let db = fast_retry_db(&dir);
+    let engine = DownloadEngine::new(Arc::clone(&db));
+    let mut rx = engine.subscribe();
+
+    let (payload, _) = deterministic_payload(1024);
+
+    // 403 Forbidden
+    let mut cfg_403 = MockServerConfig::new(Arc::clone(&payload), "\"403-v1\"");
+    cfg_403.forced_status = Some(403);
+    let (url_403, h403) = spawn_mock_server(Arc::new(cfg_403)).await;
+
+    let mut req_403 = NewDownloadRequest::new(format!("{url_403}/forbidden.mp4"));
+    req_403.destination_dir = Some(dir.clone());
+    let t403 = engine.add_download(req_403).await.unwrap();
+    match wait_for_terminal_event(&mut rx, t403.id, 10).await {
+        DownloadEvent::TaskFailed { .. } => {}
+        other => panic!("expected TaskFailed on 403, got {other:?}"),
+    }
+    assert!(!dir.join("forbidden.mp4").exists());
+
+    // 404 Not Found with reject_head=true (forces GET Range fallback)
+    let mut cfg_404 = MockServerConfig::new(Arc::clone(&payload), "\"404-v1\"");
+    cfg_404.reject_head = true;
+    cfg_404.forced_status = Some(404);
+    let (url_404, h404) = spawn_mock_server(Arc::new(cfg_404)).await;
+
+    let mut req_404 = NewDownloadRequest::new(format!("{url_404}/missing.mp4"));
+    req_404.destination_dir = Some(dir.clone());
+    let t404 = engine.add_download(req_404).await.unwrap();
+    match wait_for_terminal_event(&mut rx, t404.id, 10).await {
+        DownloadEvent::TaskFailed { .. } => {}
+        other => panic!("expected TaskFailed on 404, got {other:?}"),
+    }
+    assert!(!dir.join("missing.mp4").exists());
+
+    engine.shutdown().await;
+    h403.abort();
+    h404.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

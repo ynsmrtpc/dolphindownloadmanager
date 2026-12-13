@@ -16,6 +16,7 @@ import type {
   Category,
   DownloadQueue,
   ProbeInfoDto,
+  Protocol,
   UiLang,
 } from "../types/ddm";
 import {
@@ -30,11 +31,90 @@ function getSavedLang(): UiLang {
   return window.localStorage.getItem("ddm_ui_lang") === "en" ? "en" : "tr";
 }
 
+function isYtdlpUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl.trim());
+    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+    const host = u.hostname.toLowerCase().replace(/^(www\.|m\.)/, "");
+    const path = u.pathname.toLowerCase();
+    if (host === "youtube.com") {
+      return path === "/watch" || path.startsWith("/watch/") || path.startsWith("/shorts/") || path === "/shorts" || path.startsWith("/live/");
+    }
+    if (host === "music.youtube.com") {
+      return path === "/watch" || path.startsWith("/watch/");
+    }
+    if (host === "youtu.be") {
+      return path.replace(/^\/+|\/+$/g, "").length > 1;
+    }
+    if (host === "vimeo.com" || host === "player.vimeo.com") {
+      const trimmed = path.replace(/^\/+|\/+$/g, "");
+      return trimmed.length > 0 && !trimmed.includes(".");
+    }
+    if (host === "tiktok.com") {
+      return path.replace(/^\/+|\/+$/g, "").length > 1;
+    }
+    if (host === "twitch.tv") {
+      return path.startsWith("/videos/") && path.length > "/videos/".length;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function resolveProtocolFromMediaType(
+  mediaType: string | null | undefined,
+): Protocol | null {
+  const mt = mediaType?.trim().toLowerCase();
+  if (!mt) return null;
+  if (
+    mt === "hls" ||
+    mt === "m3u8" ||
+    mt === "m3u" ||
+    mt === "application/vnd.apple.mpegurl" ||
+    mt === "application/x-mpegurl" ||
+    mt === "audio/mpegurl" ||
+    mt === "audio/x-mpegurl"
+  ) {
+    return "hls";
+  }
+  if (mt === "dash" || mt === "mpd" || mt === "application/dash+xml") {
+    return "dash";
+  }
+  return null;
+}
+
+function normalizeStreamingFilename(name: string, protocol: Protocol | null): string {
+  const trimmed = name.trim();
+  if (!trimmed) return trimmed;
+  if (protocol !== "hls" && protocol !== "dash") return trimmed;
+  const lower = trimmed.toLowerCase();
+  for (const ext of [".m3u8", ".m3u", ".mpd", ".txt"]) {
+    if (lower.endsWith(ext)) {
+      const stem = trimmed.slice(0, trimmed.length - ext.length).replace(/\.+$/, "");
+      return stem ? `${stem}.mp4` : "video.mp4";
+    }
+  }
+  if (!trimmed.includes(".")) {
+    return `${trimmed}.mp4`;
+  }
+  return trimmed;
+}
+
 function deriveInitialFilename(payload: BrowserDownloadPayload): string {
+  const mediaProtocol = resolveProtocolFromMediaType(payload.media_type);
+  const ytdlpMode =
+    payload.media_type?.trim().toLowerCase() === "ytdlp" || isYtdlpUrl(payload.url);
   const explicit = payload.filename?.trim();
-  if (explicit) return explicit;
+  if (explicit) return normalizeStreamingFilename(explicit, mediaProtocol);
 
   const extFromUrlOrMedia = (() => {
+    if (ytdlpMode) {
+      return payload.quality?.trim().toLowerCase() === "audio" ? "m4a" : "mp4";
+    }
+    if (mediaProtocol === "hls" || mediaProtocol === "dash") {
+      return "mp4";
+    }
     try {
       const u = new URL(payload.url);
       const last = u.pathname.split("/").filter(Boolean).pop() ?? "";
@@ -47,7 +127,7 @@ function deriveInitialFilename(payload: BrowserDownloadPayload): string {
       // ignore invalid url
     }
     const mt = payload.media_type?.trim().toLowerCase();
-    if (mt === "hls" || mt === "dash" || mt === "video" || mt === "mp4" || mt === "video/mp4") {
+    if (mt === "video" || mt === "mp4" || mt === "video/mp4") {
       return "mp4";
     }
     if (mt === "webm" || mt === "video/webm") return "webm";
@@ -70,9 +150,13 @@ function deriveInitialFilename(payload: BrowserDownloadPayload): string {
 
   try {
     const u = new URL(payload.url);
-    return u.pathname.split("/").filter(Boolean).pop() || "download.bin";
+    const raw = u.pathname.split("/").filter(Boolean).pop() || "download.bin";
+    if (ytdlpMode) {
+      return payload.quality?.trim().toLowerCase() === "audio" ? "audio.m4a" : "video.mp4";
+    }
+    return normalizeStreamingFilename(raw, mediaProtocol);
   } catch {
-    return "download.bin";
+    return ytdlpMode || mediaProtocol ? "video.mp4" : "download.bin";
   }
 }
 
@@ -80,12 +164,18 @@ function inferCategoryFromPayload(
   filename: string,
   mediaType: string | null | undefined,
   categories: Category[],
+  quality?: string | null,
 ): string | null {
   const byName = inferCategoryId(filename, categories);
   const defaultCatId = categories.find((c) => c.is_default)?.id ?? null;
   if (byName && byName !== defaultCatId) return byName;
 
   const mt = mediaType?.trim().toLowerCase();
+  if (mt === "ytdlp") {
+    const targetId = quality?.trim().toLowerCase() === "audio" ? "music" : "video";
+    const matched = categories.find((c) => c.id === targetId);
+    if (matched) return matched.id;
+  }
   if (mt && ["hls", "dash", "video", "mp4", "webm", "mkv", "video/mp4", "video/webm"].includes(mt)) {
     const vid = categories.find((c) => c.id === "video");
     if (vid) return vid.id;
@@ -102,12 +192,17 @@ function getProtocolBadgeLabel(
   payload: BrowserDownloadPayload | null,
   filename: string,
 ): string {
-  if (probeInfo?.protocol) {
-    if (probeInfo.protocol === "hls") return "HLS";
-    if (probeInfo.protocol === "dash") return "DASH";
+  if (
+    payload?.media_type?.trim().toLowerCase() === "ytdlp" ||
+    (payload?.url ? isYtdlpUrl(payload.url) : false)
+  ) {
+    return "YT-DLP";
   }
+  const mediaProtocol = resolveProtocolFromMediaType(payload?.media_type);
+  if (mediaProtocol === "hls" || probeInfo?.protocol === "hls") return "HLS";
+  if (mediaProtocol === "dash" || probeInfo?.protocol === "dash") return "DASH";
   const mt = payload?.media_type?.trim().toUpperCase();
-  if (mt && ["HLS", "DASH", "MP4", "WEBM", "MKV", "MP3", "M4A"].includes(mt)) {
+  if (mt && ["MP4", "WEBM", "MKV", "MP3", "M4A"].includes(mt)) {
     return mt;
   }
   const ext = getExtension(filename);
@@ -180,7 +275,12 @@ export function StandaloneFileInfoWindow({
 
         const initialName = deriveInitialFilename(fetchedPayload);
         const inferredCatId =
-          inferCategoryFromPayload(initialName, fetchedPayload.media_type, cats) ??
+          inferCategoryFromPayload(
+            initialName,
+            fetchedPayload.media_type,
+            cats,
+            fetchedPayload.quality,
+          ) ??
           cats.find((c) => c.is_default)?.id ??
           cats[0]?.id ??
           "general";
@@ -206,10 +306,23 @@ export function StandaloneFileInfoWindow({
     };
   }, [token, initialPayload]);
 
-  // Auto-probe URL for true size / range support / protocol
+  // Auto-probe URL for true size / range support / protocol (skip for yt-dlp pages)
+  const isYtdlpMode = useMemo(
+    () =>
+      payload?.media_type?.trim().toLowerCase() === "ytdlp" ||
+      isYtdlpUrl(url.trim()),
+    [payload?.media_type, url],
+  );
+
   useEffect(() => {
     const trimmed = url.trim();
     if (!trimmed || !/^https?:\/\/|^ftp:\/\//i.test(trimmed)) return;
+    if (isYtdlpMode) {
+      setProbing(false);
+      setProbeInfo(null);
+      setProbeError(false);
+      return;
+    }
 
     let cancelled = false;
     const timer = window.setTimeout(async () => {
@@ -229,9 +342,13 @@ export function StandaloneFileInfoWindow({
           payload?.filename?.trim() || payload?.page_title?.trim(),
         );
         if (!filenameEdited && !hadExplicitTitleOrName && info.filename) {
-          setFilename(info.filename);
+          const mediaProto =
+            resolveProtocolFromMediaType(payload?.media_type) ??
+            (info.protocol === "hls" || info.protocol === "dash" ? info.protocol : null);
+          const normalized = normalizeStreamingFilename(info.filename, mediaProto);
+          setFilename(normalized);
           const inferred = inferCategoryFromPayload(
-            info.filename,
+            normalized,
             payload?.media_type,
             categories,
           );
@@ -268,12 +385,14 @@ export function StandaloneFileInfoWindow({
     filenameEdited,
     saveDirEdited,
     categories,
+    isYtdlpMode,
   ]);
 
   const protocolLabel = useMemo(
     () => getProtocolBadgeLabel(probeInfo, payload, filename),
     [probeInfo, payload, filename],
   );
+  const hasAudioTrack = Boolean(payload?.audio_url?.trim());
 
   const handleCategoryChange = (nextId: string) => {
     setCategoryId(nextId);
@@ -289,13 +408,31 @@ export function StandaloneFileInfoWindow({
     setSubmitting(true);
     setSubmitError(null);
     try {
+      const explicitProtocol =
+        resolveProtocolFromMediaType(payload?.media_type) ??
+        (probeInfo?.protocol === "hls" || probeInfo?.protocol === "dash"
+          ? probeInfo.protocol
+          : null);
+      const finalFilename = normalizeStreamingFilename(
+        filename.trim(),
+        explicitProtocol,
+      );
+      const headers: Record<string, string> = { ...(payload?.headers ?? {}) };
+      if (payload?.quality?.trim()) {
+        headers["X-DDM-Quality"] = payload.quality.trim();
+      }
+      if (payload?.media_type?.trim()) {
+        headers["X-DDM-Media-Type"] = payload.media_type.trim();
+      }
       const req = buildDefaultRequest(trimmedUrl, {
-        filename: filename.trim() || null,
+        protocol: explicitProtocol,
+        audio_url: payload?.audio_url?.trim() || null,
+        filename: finalFilename || null,
         destination_dir: saveDir.trim() || null,
         category_id: categoryId || null,
         queue_id: queueId || null,
         max_segments: maxSegments,
-        headers: payload?.headers ?? {},
+        headers,
         cookies: payload?.cookies ?? null,
         referer: payload?.referer ?? null,
         user_agent: payload?.user_agent ?? null,
@@ -369,6 +506,13 @@ export function StandaloneFileInfoWindow({
           <span className="rounded-md border border-sky-500/30 bg-sky-500/15 px-2 py-0.5 text-[10px] font-bold tracking-wider text-sky-300 uppercase">
             {protocolLabel}
           </span>
+          {hasAudioTrack && (
+            <span className="rounded-md border border-emerald-500/30 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
+              {protocolLabel === "HLS"
+                ? dict.fileInfoWindow.audioBadgeHls
+                : dict.fileInfoWindow.audioBadgeVideo}
+            </span>
+          )}
           {payload.quality && (
             <span className="rounded-md border border-violet-500/30 bg-violet-500/15 px-2 py-0.5 text-[10px] font-bold text-violet-300">
               {payload.quality}
@@ -437,6 +581,8 @@ export function StandaloneFileInfoWindow({
               </>
             ) : probeError ? (
               <span className="text-amber-400">{dict.fileInfoWindow.probeFailed}</span>
+            ) : isYtdlpMode ? (
+              <span className="text-sky-300">{dict.fileInfoWindow.ytdlpReady}</span>
             ) : (
               <span className="text-slate-400">
                 {dict.fileInfoWindow.protocolLabel}: {protocolLabel}
@@ -534,6 +680,11 @@ export function StandaloneFileInfoWindow({
           {(payload.cookies || payload.referer) && (
             <p className="text-[10px] text-emerald-400/90">
               • {dict.fileInfoWindow.browserHeadersAttached}
+            </p>
+          )}
+          {hasAudioTrack && (
+            <p className="text-[10px] text-sky-300/90">
+              • {dict.fileInfoWindow.audioAttachedNote}
             </p>
           )}
 

@@ -106,6 +106,7 @@ impl Database {
                 CREATE TABLE IF NOT EXISTS downloads (
                     id TEXT PRIMARY KEY,
                     url TEXT NOT NULL,
+                    audio_url TEXT,
                     final_url TEXT,
                     filename TEXT NOT NULL,
                     destination_dir TEXT NOT NULL,
@@ -177,6 +178,9 @@ impl Database {
                 params![CURRENT_SCHEMA_VERSION, Utc::now().to_rfc3339()],
             )?;
         }
+
+        // Safe column upgrade for existing user SQLite databases created prior to `audio_url`.
+        let _ = conn.execute("ALTER TABLE downloads ADD COLUMN audio_url TEXT", []);
 
         Ok(())
     }
@@ -308,22 +312,23 @@ impl Database {
         conn.execute(
             r#"
             INSERT INTO downloads (
-                id, url, final_url, filename, destination_dir, protocol, status,
+                id, url, audio_url, final_url, filename, destination_dir, protocol, status,
                 total_bytes, downloaded_bytes, resumable, max_segments, etag, last_modified,
                 mime_type, category_id, queue_id, speed_limit_bps, headers_json, cookies,
                 referer, user_agent, auth_json, proxy_json, expected_checksum, checksum_algo,
                 post_action_json, error_message, retry_count, created_at, updated_at, completed_at
             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                ?8, ?9, ?10, ?11, ?12, ?13,
-                ?14, ?15, ?16, ?17, ?18, ?19,
-                ?20, ?21, ?22, ?23, ?24, ?25,
-                ?26, ?27, ?28, ?29, ?30, ?31
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18, ?19, ?20,
+                ?21, ?22, ?23, ?24, ?25, ?26,
+                ?27, ?28, ?29, ?30, ?31, ?32
             )
             "#,
             params![
                 task.id.to_string(),
                 task.url,
+                task.audio_url,
                 task.final_url,
                 task.filename,
                 task.destination_dir.to_string_lossy().to_string(),
@@ -421,39 +426,41 @@ impl Database {
             r#"
             UPDATE downloads SET
                 url = ?2,
-                final_url = ?3,
-                filename = ?4,
-                destination_dir = ?5,
-                protocol = ?6,
-                status = ?7,
-                total_bytes = ?8,
-                downloaded_bytes = ?9,
-                resumable = ?10,
-                max_segments = ?11,
-                etag = ?12,
-                last_modified = ?13,
-                mime_type = ?14,
-                category_id = ?15,
-                queue_id = ?16,
-                speed_limit_bps = ?17,
-                headers_json = ?18,
-                cookies = ?19,
-                referer = ?20,
-                user_agent = ?21,
-                auth_json = ?22,
-                proxy_json = ?23,
-                expected_checksum = ?24,
-                checksum_algo = ?25,
-                post_action_json = ?26,
-                error_message = ?27,
-                retry_count = ?28,
-                updated_at = ?29,
-                completed_at = ?30
+                audio_url = ?3,
+                final_url = ?4,
+                filename = ?5,
+                destination_dir = ?6,
+                protocol = ?7,
+                status = ?8,
+                total_bytes = ?9,
+                downloaded_bytes = ?10,
+                resumable = ?11,
+                max_segments = ?12,
+                etag = ?13,
+                last_modified = ?14,
+                mime_type = ?15,
+                category_id = ?16,
+                queue_id = ?17,
+                speed_limit_bps = ?18,
+                headers_json = ?19,
+                cookies = ?20,
+                referer = ?21,
+                user_agent = ?22,
+                auth_json = ?23,
+                proxy_json = ?24,
+                expected_checksum = ?25,
+                checksum_algo = ?26,
+                post_action_json = ?27,
+                error_message = ?28,
+                retry_count = ?29,
+                updated_at = ?30,
+                completed_at = ?31
             WHERE id = ?1
             "#,
             params![
                 task.id.to_string(),
                 task.url,
+                task.audio_url,
                 task.final_url,
                 task.filename,
                 task.destination_dir.to_string_lossy().to_string(),
@@ -1025,6 +1032,7 @@ fn row_to_download_task(row: &Row<'_>) -> rusqlite::Result<DownloadTask> {
     Ok(DownloadTask {
         id: parse_uuid(&id_str, 0)?,
         url: row.get("url")?,
+        audio_url: row.get("audio_url")?,
         final_url: row.get("final_url")?,
         filename: row.get("filename")?,
         destination_dir: PathBuf::from(dest_str),
@@ -1164,6 +1172,7 @@ mod tests {
         DownloadTask {
             id,
             url: format!("https://example.com/{filename}"),
+            audio_url: None,
             final_url: Some(format!("https://cdn.example.com/{filename}")),
             filename: filename.to_string(),
             destination_dir: PathBuf::from("/tmp/downloads"),
@@ -1383,5 +1392,49 @@ mod tests {
             .prune_speed_history_before(Utc::now() + Duration::seconds(60))
             .unwrap();
         assert_eq!(pruned, 1);
+    }
+
+    #[test]
+    fn upgrades_legacy_downloads_table_without_audio_url() {
+        let dir = std::env::temp_dir().join(format!("ddm_db_upgrade_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy.db");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+                INSERT INTO schema_migrations (version, applied_at) VALUES (1, '2026-01-01T00:00:00Z');
+                CREATE TABLE categories (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, extensions_json TEXT NOT NULL, save_dir TEXT NOT NULL, icon TEXT, is_default INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE queues (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, max_concurrent INTEGER NOT NULL, speed_limit_bps INTEGER, schedule_json TEXT NOT NULL, post_action_json TEXT NOT NULL, is_default INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+                CREATE TABLE downloads (
+                    id TEXT PRIMARY KEY, url TEXT NOT NULL, final_url TEXT, filename TEXT NOT NULL,
+                    destination_dir TEXT NOT NULL, protocol TEXT NOT NULL, status TEXT NOT NULL,
+                    total_bytes INTEGER, downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                    resumable INTEGER NOT NULL DEFAULT 0, max_segments INTEGER NOT NULL DEFAULT 8,
+                    etag TEXT, last_modified TEXT, mime_type TEXT, category_id TEXT, queue_id TEXT,
+                    speed_limit_bps INTEGER, headers_json TEXT NOT NULL, cookies TEXT, referer TEXT,
+                    user_agent TEXT, auth_json TEXT, proxy_json TEXT, expected_checksum TEXT,
+                    checksum_algo TEXT, post_action_json TEXT NOT NULL, error_message TEXT,
+                    retry_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL, completed_at TEXT
+                );
+                CREATE TABLE segments (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, segment_index INTEGER NOT NULL, start_byte INTEGER NOT NULL, end_byte INTEGER, downloaded_bytes INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, temp_path TEXT NOT NULL, updated_at TEXT NOT NULL);
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+                CREATE TABLE speed_history (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, speed_bps INTEGER NOT NULL, recorded_at TEXT NOT NULL);
+                "#,
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&db_path).expect("open legacy db and upgrade");
+        let mut task = sample_task(Uuid::new_v4(), "video.mp4");
+        task.audio_url = Some("https://cdn.example.com/sublist_aud1.txt".to_string());
+        db.insert_download(&task).expect("insert with audio_url");
+        let loaded = db.get_download(task.id).unwrap().unwrap();
+        assert_eq!(loaded.audio_url, task.audio_url);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

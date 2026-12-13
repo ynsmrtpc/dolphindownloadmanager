@@ -8,6 +8,13 @@
     source: 'fetch' | 'xhr' | 'config';
   }
 
+  interface DdmHlsManifestEvent {
+    __ddm_hls_manifest: true;
+    url: string;
+    text: string;
+    pageTitle?: string;
+  }
+
   const win = window as Window & { __ddmPageHookInstalled?: boolean };
   if (win.__ddmPageHookInstalled) {
     return;
@@ -22,12 +29,20 @@
     // Ignore DOM access issues
   }
 
-  const pendingEvents: DdmPageMediaEvent[] = [];
+  const pendingEvents: Array<DdmPageMediaEvent | DdmHlsManifestEvent> = [];
   const emittedUrls = new Set<string>();
+  const emittedManifests = new Set<string>();
   const MAX_PENDING = 60;
+  const MAX_PLAYLIST_INSPECT_BYTES = 512 * 1024;
 
   const MEDIA_URL_RE =
     /(?:\.(?:m3u8|mpd|mp4|m4v|webm|mkv|mov|flv|avi|mp3|m4a|aac|ogg|opus|flac)(?:[?#]|$)|\/videoplayback(?:[?#]|$)|googlevideo\.com\/videoplayback|manifest\(format=(?:m3u8|mpd)|[?&](?:format|type)=(?:m3u8|mpd|mp4|webm)|[?&]mime=(?:video|audio)|\/hls\/)/i;
+
+  const PLAYLIST_INSPECT_URL_RE =
+    /(?:\.(?:m3u8|m3u|txt)(?:[?#]|$)|sublist|master|playlist|hls)/i;
+
+  const PLAYLIST_INSPECT_MIME_RE =
+    /(?:mpegurl|text\/plain|application\/octet-stream|binary\/octet-stream)/i;
 
   const SEGMENT_URL_RE =
     /(?:^|[-_/.])(?:seg|segment|frag|fragment|chunk|part|slice|sq)[-_.]?\d+\.(?:ts|m4s|cmfv|cmfa)(?:[?#]|$)|\.(?:m4s|cmfv|cmfa)(?:[?#]|$)/i;
@@ -37,6 +52,11 @@
 
   const MEDIA_MIME_RE =
     /^(?:video\/|audio\/|application\/(?:vnd\.apple\.mpegurl|x-mpegurl|mpegurl|dash\+xml))/i;
+
+  const isYouTubeHost = /(?:^|\.)(?:youtube\.com|youtu\.be|youtube-nocookie\.com)$/i.test(
+    window.location.hostname
+  );
+  const VIDEOPLAYBACK_URL_RE = /(?:googlevideo\.com\/videoplayback|\/videoplayback(?:[?#]|$))/i;
 
   function resolveAbsoluteUrl(rawUrl: string): string | null {
     if (!rawUrl || typeof rawUrl !== 'string') return null;
@@ -53,6 +73,9 @@
 
   function postMedia(event: DdmPageMediaEvent): void {
     if (SEGMENT_URL_RE.test(event.url)) {
+      return;
+    }
+    if (isYouTubeHost && VIDEOPLAYBACK_URL_RE.test(event.url)) {
       return;
     }
     const dedupKey = `${event.url}|${event.contentType ?? ''}|${event.contentRange ?? ''}`;
@@ -107,6 +130,155 @@
     return false;
   }
 
+  function isExtM3uText(text: string): boolean {
+    if (!text) return false;
+    return text.replace(/^\uFEFF/, '').trimStart().startsWith('#EXTM3U');
+  }
+
+  function postHlsManifest(url: string, text: string): void {
+    if (!isExtM3uText(text)) return;
+    const dedupKey = `${url}|${text.length}`;
+    if (emittedManifests.has(dedupKey)) return;
+    if (emittedManifests.size > 200) {
+      emittedManifests.clear();
+    }
+    emittedManifests.add(dedupKey);
+
+    const event: DdmHlsManifestEvent = {
+      __ddm_hls_manifest: true,
+      url,
+      text,
+      pageTitle: document.title || undefined,
+    };
+
+    pendingEvents.push(event);
+    if (pendingEvents.length > MAX_PENDING) {
+      pendingEvents.shift();
+    }
+
+    try {
+      window.postMessage(event, '*');
+    } catch {
+      // Ignore postMessage failure
+    }
+  }
+
+  function shouldInspectPlaylistResponse(
+    url: string,
+    contentType?: string | null,
+    contentLength?: number
+  ): boolean {
+    if (SEGMENT_URL_RE.test(url)) return false;
+    if (
+      contentLength !== undefined &&
+      Number.isFinite(contentLength) &&
+      contentLength > MAX_PLAYLIST_INSPECT_BYTES
+    ) {
+      return false;
+    }
+
+    const mime = (contentType ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+    const hasUrlHint = PLAYLIST_INSPECT_URL_RE.test(url);
+
+    if (
+      (mime.startsWith('video/') || mime.startsWith('audio/') || mime.startsWith('image/')) &&
+      !hasUrlHint
+    ) {
+      return false;
+    }
+
+    if (hasUrlHint) {
+      return true;
+    }
+
+    if (mime && PLAYLIST_INSPECT_MIME_RE.test(mime)) {
+      if (mime.includes('octet-stream')) {
+        return contentLength === undefined || contentLength < MAX_PLAYLIST_INSPECT_BYTES;
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  async function inspectFetchPlaylistResponse(response: Response, url: string): Promise<void> {
+    try {
+      if (response.type === 'opaque') return;
+      const cloned = response.clone();
+      const reader = cloned.body?.getReader?.();
+      if (!reader) {
+        const text = await cloned.text();
+        if (text.length <= MAX_PLAYLIST_INSPECT_BYTES && isExtM3uText(text)) {
+          postHlsManifest(url, text);
+        }
+        return;
+      }
+
+      const decoder = new TextDecoder('utf-8');
+      let totalBytes = 0;
+      let text = '';
+      let verifiedHeader = false;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_PLAYLIST_INSPECT_BYTES) {
+            void reader.cancel().catch(() => {});
+            return;
+          }
+          text += decoder.decode(value, { stream: true });
+          if (!verifiedHeader) {
+            const trimmed = text.replace(/^\uFEFF/, '').trimStart();
+            if (trimmed.length >= 7) {
+              if (!trimmed.startsWith('#EXTM3U')) {
+                void reader.cancel().catch(() => {});
+                return;
+              }
+              verifiedHeader = true;
+            }
+          }
+        }
+      }
+
+      text += decoder.decode();
+      if (isExtM3uText(text)) {
+        postHlsManifest(url, text);
+      }
+    } catch {
+      // Ignore inspection errors
+    }
+  }
+
+  function inspectXhrPlaylistResponse(xhr: XMLHttpRequest, url: string): void {
+    try {
+      if (xhr.readyState !== 4) return;
+      if (xhr.responseType === '' || xhr.responseType === 'text') {
+        const text = xhr.responseText;
+        if (
+          typeof text === 'string' &&
+          text.length <= MAX_PLAYLIST_INSPECT_BYTES &&
+          isExtM3uText(text)
+        ) {
+          postHlsManifest(url, text);
+        }
+      } else if (
+        xhr.responseType === 'arraybuffer' &&
+        xhr.response instanceof ArrayBuffer &&
+        xhr.response.byteLength > 7 &&
+        xhr.response.byteLength <= MAX_PLAYLIST_INSPECT_BYTES
+      ) {
+        const text = new TextDecoder('utf-8').decode(xhr.response);
+        if (isExtM3uText(text)) {
+          postHlsManifest(url, text);
+        }
+      }
+    } catch {
+      // Ignore XHR inspection errors
+    }
+  }
+
   function extractMediaUrlsFromConfigText(text: string): void {
     if (!text || text.length > 512_000) return;
     const matches = text.match(
@@ -141,6 +313,34 @@
       }
     }
   });
+
+  if (isYouTubeHost) {
+    const notifyYtNav = () => {
+      try {
+        window.postMessage({ __ddm_yt_nav: true, url: window.location.href }, '*');
+      } catch {
+        // Ignore
+      }
+    };
+    const origPushState = history.pushState;
+    if (typeof origPushState === 'function') {
+      history.pushState = function ddmPushState(...args) {
+        const res = origPushState.apply(this, args);
+        notifyYtNav();
+        return res;
+      };
+    }
+    const origReplaceState = history.replaceState;
+    if (typeof origReplaceState === 'function') {
+      history.replaceState = function ddmReplaceState(...args) {
+        const res = origReplaceState.apply(this, args);
+        notifyYtNav();
+        return res;
+      };
+    }
+    window.addEventListener('yt-navigate-finish', notifyYtNav);
+    window.addEventListener('yt-page-data-updated', notifyYtNav);
+  }
 
   // 1. Hook window.fetch
   const originalFetch = window.fetch;
@@ -196,6 +396,10 @@
                     contentRange: contentRange ?? undefined,
                     source: 'fetch',
                   });
+                }
+
+                if (shouldInspectPlaylistResponse(finalUrl, contentType, contentLength)) {
+                  void inspectFetchPlaylistResponse(response, finalUrl);
                 } else if (
                   PLAYER_CONFIG_URL_RE.test(finalUrl) &&
                   contentType &&
@@ -289,6 +493,13 @@
                   contentRange: contentRange ?? undefined,
                   source: 'xhr',
                 });
+              }
+
+              if (
+                this.readyState === 4 &&
+                shouldInspectPlaylistResponse(finalUrl, contentType, contentLength)
+              ) {
+                inspectXhrPlaylistResponse(this, finalUrl);
               } else if (
                 this.readyState === 4 &&
                 PLAYER_CONFIG_URL_RE.test(finalUrl) &&

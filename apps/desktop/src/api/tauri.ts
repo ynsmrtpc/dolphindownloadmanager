@@ -568,17 +568,20 @@ class MockBackend {
       }
     }
     const lower = filename.toLowerCase();
-    const protocol = lower.endsWith(".m3u8")
-      ? "hls"
-      : lower.endsWith(".mpd")
-        ? "dash"
-        : request.url.startsWith("ftp://")
-          ? "ftp"
-          : "https";
+    const protocol =
+      request.protocol ??
+      (lower.endsWith(".m3u8")
+        ? "hls"
+        : lower.endsWith(".mpd")
+          ? "dash"
+          : request.url.startsWith("ftp://")
+            ? "ftp"
+            : "https");
 
     const task: DownloadTask = {
       id: crypto.randomUUID(),
       url: request.url,
+      audio_url: request.audio_url ?? null,
       final_url: null,
       filename,
       destination_dir: request.destination_dir || this.settings.default_download_dir,

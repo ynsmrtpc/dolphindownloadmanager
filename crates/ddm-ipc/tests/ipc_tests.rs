@@ -92,6 +92,14 @@ fn payload_conversion_and_ipc_json_contract() {
             assert_eq!(core_req.referer.as_deref(), Some("https://example.com/"));
             assert_eq!(core_req.user_agent.as_deref(), Some("TestAgent/1.0"));
             assert_eq!(core_req.cookies.as_deref(), Some("sid=abc"));
+            assert_eq!(
+                core_req.headers.get("X-DDM-Quality").map(String::as_str),
+                Some("1080p")
+            );
+            assert_eq!(
+                core_req.headers.get("X-DDM-Media-Type").map(String::as_str),
+                Some("archive")
+            );
             assert!(core_req.start_immediately);
         }
         other => panic!("unexpected variant: {other:?}"),
@@ -114,6 +122,36 @@ fn payload_conversion_and_ipc_json_contract() {
         serde_json::from_str(&serde_json::to_string(&err_resp).unwrap()).unwrap();
     assert!(!err_roundtrip.is_ok());
     assert_eq!(err_roundtrip, err_resp);
+
+    // Disguised .txt HLS + dual audio_url payload mapping
+    let hls_json = r#"{
+        "type": "add_download",
+        "payload": {
+            "url": "https://cdn.example.com/sublist_2.txt",
+            "audio_url": "https://cdn.example.com/sublist_aud1.txt",
+            "filename": "sublist_2.txt",
+            "media_type": "hls",
+            "page_title": "Sample Film 1080p"
+        }
+    }"#;
+    let hls_req: IpcRequest = serde_json::from_str(hls_json).expect("deserialize HLS AddDownload");
+    match hls_req {
+        IpcRequest::AddDownload { payload } => {
+            let core_req = payload.to_new_download_request();
+            assert_eq!(core_req.protocol, Some(ddm_core::Protocol::Hls));
+            assert_eq!(
+                core_req.audio_url.as_deref(),
+                Some("https://cdn.example.com/sublist_aud1.txt")
+            );
+            assert_eq!(core_req.filename.as_deref(), Some("sublist_2.mp4"));
+
+            let mut title_only = payload.clone();
+            title_only.filename = None;
+            let title_req = title_only.to_new_download_request();
+            assert_eq!(title_req.filename.as_deref(), Some("Sample Film 1080p.mp4"));
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -310,6 +348,7 @@ async fn http_bridge_endpoints_cors_and_fallback() {
                 cookies: None,
                 headers: HashMap::new(),
                 media_type: None,
+                audio_url: None,
                 quality: None,
                 show_dialog: None,
                 page_title: None,

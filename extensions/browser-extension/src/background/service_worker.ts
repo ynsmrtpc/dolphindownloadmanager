@@ -2,11 +2,26 @@ import { DolphinBridge } from '../shared/bridge';
 import {
   classifyMediaRequest,
   deduplicateMediaList,
+  ensureMp4Extension,
   isHttpUrl,
   normalizeUrlForDedup,
   parseContentDispositionFilename,
   shouldInterceptDownload,
 } from '../shared/filters';
+import {
+  applyHlsMasterToMediaList,
+  applyHlsMediaPlaylistToMediaList,
+  createTabHlsState,
+  harvestHeadersForSuppressedMedia,
+  isMasterPlaylist,
+  isUrlSuppressedByHlsMaster,
+  TabHlsState,
+} from '../shared/hls_parser';
+import {
+  isYouTubePageUrl,
+  reconcileYouTubeTabMedia,
+  shouldSuppressVideoPlayback,
+} from '../shared/youtube';
 import {
   DEFAULT_SETTINGS,
   DetectedMedia,
@@ -41,11 +56,21 @@ let bypassHeld = false;
 let bypassHeldAt = 0;
 
 const tabMediaMap = new Map<number, DetectedMedia[]>();
+const tabHlsStateMap = new Map<number, TabHlsState>();
 const tabUrlMap = new Map<number, string>();
 const tabTitleMap = new Map<number, string>();
 const tabSubframeVideoMap = new Map<number, Set<number>>();
 const requestHeadersCache = new Map<string, CachedRequestHeaders>();
 const fallbackBypassUrls = new Set<string>();
+
+function getTabHlsState(tabId: number): TabHlsState {
+  let state = tabHlsStateMap.get(tabId);
+  if (!state) {
+    state = createTabHlsState();
+    tabHlsStateMap.set(tabId, state);
+  }
+  return state;
+}
 
 function isBypassActive(): boolean {
   if (!bypassHeld) return false;
@@ -211,6 +236,7 @@ function notifyTabMedia(tabId: number, media: DetectedMedia[]): void {
 function clearTabMedia(tabId: number): void {
   if (tabId < 0) return;
   tabMediaMap.delete(tabId);
+  tabHlsStateMap.delete(tabId);
   tabSubframeVideoMap.delete(tabId);
   void updateTabBadge(tabId, 0);
   notifyTabMedia(tabId, []);
@@ -411,7 +437,27 @@ async function handleContextMenuClick(
 
 // 3. Video / Audio Stream Sniffer (WebRequest + Page Hook)
 function addDetectedMediaToTab(tabId: number, media: DetectedMedia): void {
+  if (
+    shouldSuppressVideoPlayback({
+      mediaUrl: media.url,
+      tabUrl: tabUrlMap.get(tabId),
+      referer: media.referer,
+    })
+  ) {
+    return;
+  }
+
   const existing = tabMediaMap.get(tabId) ?? [];
+  const hlsState = tabHlsStateMap.get(tabId);
+  if (hlsState && isUrlSuppressedByHlsMaster(hlsState, media.canonicalUrl)) {
+    const updated = harvestHeadersForSuppressedMedia(hlsState, existing, media);
+    if (updated !== existing) {
+      tabMediaMap.set(tabId, updated);
+      notifyTabMedia(tabId, updated);
+    }
+    return;
+  }
+
   const next = deduplicateMediaList(existing, media);
   tabMediaMap.set(tabId, next);
 
@@ -491,6 +537,18 @@ function handleSniffResponse(details: chrome.webRequest.WebResponseHeadersDetail
     tabUrlMap.get(details.tabId) ||
     undefined;
 
+  if (
+    shouldSuppressVideoPlayback({
+      mediaUrl: details.url,
+      tabUrl: tabUrlMap.get(details.tabId),
+      referer,
+      documentUrl: details.documentUrl,
+      initiator: details.initiator,
+    })
+  ) {
+    return;
+  }
+
   const requestHeaders: Record<string, string> = {
     ...(cachedReqHeaders?.headers ?? {}),
   };
@@ -564,19 +622,33 @@ registerWebRequestListeners();
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabMediaMap.delete(tabId);
+  tabHlsStateMap.delete(tabId);
   tabUrlMap.delete(tabId);
   tabTitleMap.delete(tabId);
   tabSubframeVideoMap.delete(tabId);
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (changeInfo.url) {
-    tabUrlMap.set(tabId, changeInfo.url);
-  }
   if (changeInfo.title) {
     tabTitleMap.set(tabId, changeInfo.title);
   } else if (tab?.title) {
     tabTitleMap.set(tabId, tab.title);
+  }
+  const currentUrl = changeInfo.url || tab?.url || tabUrlMap.get(tabId);
+  if (changeInfo.url) {
+    tabUrlMap.set(tabId, changeInfo.url);
+  }
+  if (currentUrl && isYouTubePageUrl(currentUrl) && (changeInfo.url || changeInfo.title)) {
+    const next = reconcileYouTubeTabMedia({
+      tabId,
+      pageUrl: currentUrl,
+      rawTitle: changeInfo.title || tab?.title || tabTitleMap.get(tabId),
+      existingMedia: tabMediaMap.get(tabId) ?? [],
+      referer: currentUrl,
+    });
+    tabMediaMap.set(tabId, next);
+    void updateTabBadge(tabId, next.length);
+    notifyTabMedia(tabId, next);
   }
 });
 
@@ -621,13 +693,17 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
         sendResponse({ ok: false });
         return false;
       }
-      if (message.pageTitle && (sender.frameId === 0 || !tabTitleMap.has(tabId))) {
-        tabTitleMap.set(tabId, message.pageTitle);
-      } else if (sender.tab?.title && !tabTitleMap.has(tabId)) {
+      if (sender.tab?.title) {
         tabTitleMap.set(tabId, sender.tab.title);
+      } else if (message.pageTitle && sender.frameId === 0) {
+        tabTitleMap.set(tabId, message.pageTitle);
       }
 
-      const pageTitle = tabTitleMap.get(tabId) || message.pageTitle || sender.tab?.title;
+      const pageTitle =
+        tabTitleMap.get(tabId) ||
+        sender.tab?.title ||
+        (sender.frameId === 0 ? message.pageTitle : undefined) ||
+        message.pageTitle;
       const classified = classifyMediaRequest(message.url, message.contentType, message.contentLength, {
         contentRange: message.contentRange,
         pageTitle,
@@ -639,6 +715,18 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
       }
 
       const referer = sender.tab?.url || tabUrlMap.get(tabId) || sender.url || undefined;
+      if (
+        shouldSuppressVideoPlayback({
+          mediaUrl: message.url,
+          tabUrl: tabUrlMap.get(tabId),
+          referer,
+          documentUrl: sender.url,
+        })
+      ) {
+        sendResponse({ ok: false });
+        return false;
+      }
+
       const media: DetectedMedia = {
         id: `${tabId}:${classified.canonicalUrl}`,
         url: classified.url,
@@ -660,6 +748,87 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
 
       addDetectedMediaToTab(tabId, media);
       sendResponse({ ok: true });
+      return false;
+    }
+
+    case 'hls_manifest_detected': {
+      const tabId = sender.tab?.id;
+      if (tabId === undefined || tabId < 0 || !isHttpUrl(message.url)) {
+        sendResponse({ ok: false });
+        return false;
+      }
+
+      if (sender.tab?.title) {
+        tabTitleMap.set(tabId, sender.tab.title);
+      } else if (message.pageTitle && sender.frameId === 0) {
+        tabTitleMap.set(tabId, message.pageTitle);
+      }
+
+      const pageTitle =
+        tabTitleMap.get(tabId) ||
+        sender.tab?.title ||
+        (sender.frameId === 0 ? message.pageTitle : undefined) ||
+        message.pageTitle;
+
+      const hlsState = getTabHlsState(tabId);
+      const existingMedia = tabMediaMap.get(tabId) ?? [];
+      const defaultReferer = sender.tab?.url || tabUrlMap.get(tabId) || sender.url || undefined;
+
+      const next = isMasterPlaylist(message.text)
+        ? applyHlsMasterToMediaList({
+            tabId,
+            masterUrl: message.url,
+            text: message.text,
+            pageTitle,
+            existingMedia,
+            hlsState,
+            defaultReferer,
+          })
+        : applyHlsMediaPlaylistToMediaList({
+            tabId,
+            url: message.url,
+            text: message.text,
+            pageTitle,
+            existingMedia,
+            hlsState,
+            defaultReferer,
+          });
+
+      if (next) {
+        tabMediaMap.set(tabId, next);
+        void updateTabBadge(tabId, next.length);
+        notifyTabMedia(tabId, next);
+      }
+      sendResponse({ ok: Boolean(next) });
+      return false;
+    }
+
+    case 'youtube_page_detected': {
+      const tabId = sender.tab?.id;
+      if (tabId === undefined || tabId < 0 || !isHttpUrl(message.url)) {
+        sendResponse({ ok: false });
+        return false;
+      }
+
+      tabUrlMap.set(tabId, message.url);
+      if (message.pageTitle) {
+        tabTitleMap.set(tabId, message.pageTitle);
+      } else if (sender.tab?.title) {
+        tabTitleMap.set(tabId, sender.tab.title);
+      }
+
+      const next = reconcileYouTubeTabMedia({
+        tabId,
+        pageUrl: message.url,
+        rawTitle: message.pageTitle || sender.tab?.title || tabTitleMap.get(tabId),
+        existingMedia: tabMediaMap.get(tabId) ?? [],
+        referer: message.url,
+      });
+
+      tabMediaMap.set(tabId, next);
+      void updateTabBadge(tabId, next.length);
+      notifyTabMedia(tabId, next);
+      sendResponse({ ok: true, count: next.length });
       return false;
     }
 
@@ -690,7 +859,10 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
       void (async () => {
         await loadSettings();
         const media = message.media;
-        const cookies = await collectCookiesForUrl(media.url);
+        let cookies = await collectCookiesForUrl(media.url);
+        if (!cookies && media.audioUrl) {
+          cookies = await collectCookiesForUrl(media.audioUrl);
+        }
         const pageTitle =
           media.pageTitle || tabTitleMap.get(media.tabId) || sender.tab?.title || undefined;
         const referer =
@@ -700,14 +872,19 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
           tabUrlMap.get(media.tabId) ||
           undefined;
         const userAgent = media.requestHeaders?.['User-Agent'] || navigator.userAgent;
+        const filename =
+          media.mediaType === 'hls' || media.mediaType === 'dash'
+            ? ensureMp4Extension(media.filename)
+            : media.filename;
 
         const payload: DownloadPayload = {
           url: media.url,
-          filename: media.filename,
+          filename,
           referer,
           user_agent: userAgent,
           cookies,
           headers: media.requestHeaders,
+          audio_url: media.audioUrl,
           media_type: media.mediaType,
           quality: media.quality,
           show_dialog: true,

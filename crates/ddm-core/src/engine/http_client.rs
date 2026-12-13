@@ -287,16 +287,19 @@ async fn probe_range_get(
 
     if status == StatusCode::RANGE_NOT_SATISFIABLE {
         let total_size = parse_content_range_total(&headers);
-        return Ok(ProbeResult {
-            url: original_url.to_string(),
-            final_url: final_url.clone(),
-            total_size,
-            supports_range: false,
-            etag: header_str(&headers, "etag"),
-            last_modified: header_str(&headers, "last-modified"),
-            mime_type: parse_mime_type(&headers),
-            filename: resolve_filename(&headers, &final_url),
-        });
+        if total_size.is_some() {
+            return Ok(ProbeResult {
+                url: original_url.to_string(),
+                final_url: final_url.clone(),
+                total_size,
+                supports_range: false,
+                etag: header_str(&headers, "etag"),
+                last_modified: header_str(&headers, "last-modified"),
+                mime_type: parse_mime_type(&headers),
+                filename: resolve_filename(&headers, &final_url),
+            });
+        }
+        return Err(map_http_status_error(status));
     }
 
     if status.is_success() {

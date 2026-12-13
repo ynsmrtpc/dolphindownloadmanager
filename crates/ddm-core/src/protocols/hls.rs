@@ -192,6 +192,13 @@ pub struct HlsDownloadResult {
     pub encryption: Option<HlsKeyInfo>,
 }
 
+/// Result returned after downloading video and optional companion audio HLS streams.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HlsDualDownloadResult {
+    pub video: HlsDownloadResult,
+    pub audio: Option<HlsDownloadResult>,
+}
+
 impl HlsMasterPlaylist {
     /// Converts the master playlist into a unified [`MediaStreamInfo`] for UI selection.
     pub fn to_stream_info(&self, manifest_url: &str) -> MediaStreamInfo {
@@ -631,7 +638,7 @@ pub async fn download_hls_playlist(
     let skipped_cached = Arc::new(AtomicUsize::new(0));
 
     for (idx, init) in unique_inits.iter().enumerate() {
-        let init_path = config.temp_dir.join(format!("init_{idx:03}.seg"));
+        let init_path = config.temp_dir.join(format!("init_{idx:03}.m4s"));
         let br = init.byte_range.map(|r| HlsByteRange {
             length: r.length,
             offset: r.offset,
@@ -667,7 +674,10 @@ pub async fn download_hls_playlist(
             let skipped_cached = Arc::clone(&skipped_cached);
 
             async move {
-                let seg_path = config.temp_dir.join(format!("seg_{:06}.seg", seg.index));
+                let seg_ext = if seg.init_segment.is_some() { "m4s" } else { "ts" };
+                let seg_path = config
+                    .temp_dir
+                    .join(format!("seg_{:06}.{seg_ext}", seg.index));
                 let (bytes, was_cached) = download_single_resource(
                     &client,
                     &seg.uri,
@@ -751,6 +761,193 @@ pub async fn download_hls_url(
     }
 }
 
+/// Fetches video (and optional companion `audio_url` or master `#EXT-X-MEDIA:TYPE=AUDIO` rendition)
+/// HLS streams and downloads them concurrently with combined progress reporting.
+pub async fn download_hls_tracks(
+    video_url: &str,
+    audio_url: Option<&str>,
+    variant_uri: Option<&str>,
+    base_config: &HlsDownloadConfig,
+    cancel_token: CancellationToken,
+) -> DdmResult<HlsDualDownloadResult> {
+    if cancel_token.is_cancelled() {
+        return Err(DdmError::Cancelled);
+    }
+
+    let client = build_http_client(&base_config.request)?;
+
+    let (video_playlist, master_audio_url) = if let Some(v_uri) = variant_uri {
+        let media = fetch_media_playlist_strict(&client, v_uri, &base_config.request).await?;
+        (media, None)
+    } else {
+        match fetch_playlist(&client, video_url, &base_config.request).await? {
+            HlsPlaylist::Master(master) => {
+                let selected = master
+                    .variants
+                    .iter()
+                    .max_by_key(|v| (v.height.unwrap_or(0), v.bandwidth))
+                    .ok_or_else(|| {
+                        DdmError::MediaError("HLS master playlist contains no variants".to_string())
+                    })?;
+
+                let auto_audio = if audio_url.is_none() {
+                    select_master_audio_uri(&master, selected)
+                } else {
+                    None
+                };
+
+                let media =
+                    fetch_media_playlist_strict(&client, &selected.uri, &base_config.request)
+                        .await?;
+                (media, auto_audio)
+            }
+            HlsPlaylist::Media(media) => (media, None),
+        }
+    };
+
+    let effective_audio_url = audio_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or(master_audio_url)
+        .filter(|u| u != &video_playlist.base_url);
+
+    let audio_playlist = match effective_audio_url {
+        Some(ref aud_url) => Some(fetch_audio_media_playlist(&client, aud_url, &base_config.request).await?),
+        None => None,
+    };
+
+    let mut video_cfg = base_config.clone();
+    video_cfg.temp_dir = base_config.temp_dir.join("video");
+
+    if let Some(audio_pl) = audio_playlist {
+        let mut audio_cfg = base_config.clone();
+        audio_cfg.temp_dir = base_config.temp_dir.join("audio");
+
+        if let Some(cb) = base_config.progress_callback.clone() {
+            let total_segments = video_playlist.segments.len() + audio_pl.segments.len();
+            let started = Instant::now();
+            let state = Arc::new(std::sync::Mutex::new(((0usize, 0u64), (0usize, 0u64))));
+
+            let state_v = Arc::clone(&state);
+            let cb_v = Arc::clone(&cb);
+            video_cfg.progress_callback = Some(Arc::new(move |vp: HlsProgress| {
+                let (done, dl) = {
+                    let mut guard = state_v.lock().expect("hls progress mutex poisoned");
+                    guard.0 = (vp.completed_segments, vp.downloaded_bytes);
+                    (guard.0 .0 + guard.1 .0, guard.0 .1 + guard.1 .1)
+                };
+                let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                cb_v(HlsProgress {
+                    completed_segments: done,
+                    total_segments,
+                    downloaded_bytes: dl,
+                    speed_bps: (dl as f64 / elapsed) as u64,
+                });
+            }));
+
+            let state_a = Arc::clone(&state);
+            let cb_a = cb;
+            audio_cfg.progress_callback = Some(Arc::new(move |ap: HlsProgress| {
+                let (done, dl) = {
+                    let mut guard = state_a.lock().expect("hls progress mutex poisoned");
+                    guard.1 = (ap.completed_segments, ap.downloaded_bytes);
+                    (guard.0 .0 + guard.1 .0, guard.0 .1 + guard.1 .1)
+                };
+                let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                cb_a(HlsProgress {
+                    completed_segments: done,
+                    total_segments,
+                    downloaded_bytes: dl,
+                    speed_bps: (dl as f64 / elapsed) as u64,
+                });
+            }));
+        }
+
+        let (video_res, audio_res) = tokio::try_join!(
+            download_hls_playlist(&video_playlist, &video_cfg, cancel_token.clone()),
+            download_hls_playlist(&audio_pl, &audio_cfg, cancel_token),
+        )?;
+
+        Ok(HlsDualDownloadResult {
+            video: video_res,
+            audio: Some(audio_res),
+        })
+    } else {
+        let video_res =
+            download_hls_playlist(&video_playlist, &video_cfg, cancel_token).await?;
+        Ok(HlsDualDownloadResult {
+            video: video_res,
+            audio: None,
+        })
+    }
+}
+
+fn select_master_audio_uri(master: &HlsMasterPlaylist, variant: &HlsVariant) -> Option<String> {
+    let group_id = variant.audio_group.as_deref()?;
+    let matching: Vec<&HlsMediaRendition> = master
+        .media_renditions
+        .iter()
+        .filter(|r| {
+            r.media_type.eq_ignore_ascii_case("AUDIO")
+                && r.group_id == group_id
+                && r.uri.is_some()
+        })
+        .collect();
+
+    matching
+        .iter()
+        .find(|r| r.is_default)
+        .or_else(|| matching.iter().find(|r| r.autoselect))
+        .or_else(|| matching.first())
+        .and_then(|r| r.uri.clone())
+        .filter(|uri| uri != &variant.uri)
+}
+
+async fn fetch_media_playlist_strict(
+    client: &reqwest::Client,
+    url: &str,
+    config: &HlsRequestConfig,
+) -> DdmResult<HlsMediaPlaylist> {
+    match fetch_playlist(client, url, config).await? {
+        HlsPlaylist::Media(media) => Ok(media),
+        HlsPlaylist::Master(_) => Err(DdmError::MediaError(format!(
+            "selected HLS variant {url} resolved to another master playlist"
+        ))),
+    }
+}
+
+async fn fetch_audio_media_playlist(
+    client: &reqwest::Client,
+    url: &str,
+    config: &HlsRequestConfig,
+) -> DdmResult<HlsMediaPlaylist> {
+    match fetch_playlist(client, url, config).await? {
+        HlsPlaylist::Media(media) => Ok(media),
+        HlsPlaylist::Master(master) => {
+            let target = master
+                .media_renditions
+                .iter()
+                .filter(|r| r.media_type.eq_ignore_ascii_case("AUDIO") && r.uri.is_some())
+                .find(|r| r.is_default)
+                .or_else(|| {
+                    master
+                        .media_renditions
+                        .iter()
+                        .find(|r| r.media_type.eq_ignore_ascii_case("AUDIO") && r.uri.is_some())
+                })
+                .and_then(|r| r.uri.clone())
+                .or_else(|| master.variants.first().map(|v| v.uri.clone()))
+                .ok_or_else(|| {
+                    DdmError::MediaError(format!(
+                        "audio HLS master playlist {url} contains no audio streams"
+                    ))
+                })?;
+            fetch_media_playlist_strict(client, &target, config).await
+        }
+    }
+}
+
 async fn download_single_resource(
     client: &reqwest::Client,
     uri: &str,
@@ -770,7 +967,7 @@ async fn download_single_resource(
         }
     }
 
-    let part_path = dest_path.with_extension("seg.part");
+    let part_path = PathBuf::from(format!("{}.part", dest_path.display()));
     let mut last_err: Option<DdmError> = None;
 
     for attempt in 0..=config.max_retries {

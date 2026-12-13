@@ -274,6 +274,7 @@ fn make_task(url: &str, filename: &str, queue_id: &str, status: DownloadStatus) 
     DownloadTask {
         id: Uuid::new_v4(),
         url: url.to_string(),
+        audio_url: None,
         final_url: None,
         filename: filename.to_string(),
         destination_dir: PathBuf::from("/tmp/ddm_test"),

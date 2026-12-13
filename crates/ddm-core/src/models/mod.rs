@@ -218,6 +218,8 @@ pub enum DuplicatePolicy {
 pub struct DownloadTask {
     pub id: Uuid,
     pub url: String,
+    #[serde(default)]
+    pub audio_url: Option<String>,
     pub final_url: Option<String>,
     pub filename: String,
     pub destination_dir: PathBuf,
@@ -353,6 +355,10 @@ impl Default for AppSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewDownloadRequest {
     pub url: String,
+    #[serde(default)]
+    pub protocol: Option<Protocol>,
+    #[serde(default)]
+    pub audio_url: Option<String>,
     pub filename: Option<String>,
     pub destination_dir: Option<PathBuf>,
     pub category_id: Option<String>,
@@ -377,6 +383,8 @@ impl NewDownloadRequest {
     pub fn new(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            protocol: None,
+            audio_url: None,
             filename: None,
             destination_dir: None,
             category_id: None,

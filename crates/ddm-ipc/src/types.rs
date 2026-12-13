@@ -1,6 +1,6 @@
 //! Shared IPC and Native Messaging protocol message types.
 
-use ddm_core::NewDownloadRequest;
+use ddm_core::{NewDownloadRequest, Protocol};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -49,6 +49,8 @@ pub struct BrowserDownloadPayload {
     #[serde(default)]
     pub media_type: Option<String>,
     #[serde(default)]
+    pub audio_url: Option<String>,
+    #[serde(default)]
     pub quality: Option<String>,
     #[serde(default)]
     pub show_dialog: Option<bool>,
@@ -67,6 +69,7 @@ impl BrowserDownloadPayload {
             cookies: None,
             headers: HashMap::new(),
             media_type: None,
+            audio_url: None,
             quality: None,
             show_dialog: None,
             page_title: None,
@@ -76,7 +79,17 @@ impl BrowserDownloadPayload {
     /// Converts this browser payload into a [`NewDownloadRequest`] for `ddm-core`.
     pub fn to_new_download_request(&self) -> NewDownloadRequest {
         let mut req = NewDownloadRequest::new(self.url.trim());
-        req.filename = self
+        req.protocol = self
+            .media_type
+            .as_deref()
+            .and_then(protocol_from_media_type);
+        req.audio_url = self
+            .audio_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let raw_filename = self
             .filename
             .as_deref()
             .map(str::trim)
@@ -88,9 +101,17 @@ impl BrowserDownloadPayload {
                         title,
                         &self.url,
                         self.media_type.as_deref(),
+                        self.quality.as_deref(),
                     )
                 })
             });
+        req.filename = raw_filename.map(|name| {
+            if matches!(req.protocol, Some(Protocol::Hls | Protocol::Dash)) {
+                normalize_streaming_mp4_filename(&name)
+            } else {
+                name
+            }
+        });
         req.referer = self
             .referer
             .as_deref()
@@ -110,6 +131,24 @@ impl BrowserDownloadPayload {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         req.headers = self.headers.clone();
+        if let Some(q) = self
+            .quality
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req.headers
+                .insert("X-DDM-Quality".to_string(), q.to_string());
+        }
+        if let Some(mt) = self
+            .media_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req.headers
+                .insert("X-DDM-Media-Type".to_string(), mt.to_string());
+        }
         req.start_immediately = true;
         req
     }
@@ -119,6 +158,7 @@ fn derive_filename_from_page_title(
     raw_title: &str,
     url: &str,
     media_type: Option<&str>,
+    quality: Option<&str>,
 ) -> Option<String> {
     let replaced: String = raw_title
         .chars()
@@ -155,7 +195,7 @@ fn derive_filename_from_page_title(
         return None;
     }
 
-    if let Some(ext) = infer_extension(url, media_type) {
+    if let Some(ext) = infer_extension(url, media_type, quality) {
         let suffix = format!(".{ext}");
         if truncated
             .to_ascii_lowercase()
@@ -170,7 +210,65 @@ fn derive_filename_from_page_title(
     }
 }
 
-fn infer_extension(url: &str, media_type: Option<&str>) -> Option<String> {
+fn protocol_from_media_type(media_type: &str) -> Option<Protocol> {
+    let mt = media_type.trim().to_ascii_lowercase();
+    if matches!(
+        mt.as_str(),
+        "hls"
+            | "m3u8"
+            | "m3u"
+            | "application/vnd.apple.mpegurl"
+            | "application/x-mpegurl"
+            | "audio/mpegurl"
+            | "audio/x-mpegurl"
+    ) {
+        Some(Protocol::Hls)
+    } else if matches!(mt.as_str(), "dash" | "mpd" | "application/dash+xml") {
+        Some(Protocol::Dash)
+    } else {
+        None
+    }
+}
+
+fn normalize_streaming_mp4_filename(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return "video.mp4".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for bad_ext in [".m3u8", ".m3u", ".mpd", ".txt"] {
+        if lower.ends_with(bad_ext) {
+            let stem = trimmed[..trimmed.len() - bad_ext.len()].trim_end_matches('.');
+            return if stem.is_empty() {
+                "video.mp4".to_string()
+            } else {
+                format!("{stem}.mp4")
+            };
+        }
+    }
+    if std::path::Path::new(trimmed).extension().is_none() {
+        format!("{trimmed}.mp4")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn infer_extension(url: &str, media_type: Option<&str>, quality: Option<&str>) -> Option<String> {
+    if let Some(mt) = media_type {
+        if matches!(
+            protocol_from_media_type(mt),
+            Some(Protocol::Hls | Protocol::Dash)
+        ) {
+            return Some("mp4".to_string());
+        }
+        if mt.trim().eq_ignore_ascii_case("ytdlp") {
+            if quality.is_some_and(|q| q.trim().eq_ignore_ascii_case("audio")) {
+                return Some("m4a".to_string());
+            }
+            return Some("mp4".to_string());
+        }
+    }
+
     let without_frag = url.trim().split('#').next().unwrap_or("");
     let without_query = without_frag.split('?').next().unwrap_or("");
     let path_part = if let Some((_, rest)) = without_query.split_once("://") {

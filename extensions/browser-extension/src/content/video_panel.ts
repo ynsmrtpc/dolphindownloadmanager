@@ -1,4 +1,5 @@
-import { formatBytes, isHttpUrl } from '../shared/filters';
+import { formatBytes, formatDuration, isHttpUrl } from '../shared/filters';
+import { cleanYouTubeTitle, extractYouTubeVideoId, isYouTubePageUrl } from '../shared/youtube';
 import {
   BypassKey,
   DEFAULT_SETTINGS,
@@ -45,6 +46,10 @@ function initDolphinContentScript(): void {
   let scanTimerId: ReturnType<typeof setTimeout> | null = null;
 
   const reportedPageUrls = new Set<string>();
+  const reportedManifestKeys = new Set<string>();
+  let lastYouTubeKey = '';
+  let lastYouTubeVideoId: string | null = null;
+  let ytSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
   function sendMessageSafe<T = unknown>(msg: ExtRuntimeMessage): Promise<T | undefined> {
     return new Promise((resolve) => {
@@ -120,16 +125,63 @@ function initDolphinContentScript(): void {
     });
   }
 
+  function getYouTubeRawTitle(): string {
+    const docTitle = document.title?.trim() ?? '';
+    if (docTitle && !/^(?:\(\d+\)\s*)?youtube(?:\s+music)?$/i.test(docTitle)) {
+      return docTitle;
+    }
+    const domEl = document.querySelector<HTMLElement>(
+      'h1.ytd-watch-metadata yt-formatted-string, #above-the-fold #title h1 yt-formatted-string, ytd-reel-video-renderer[is-active] h2.title'
+    );
+    const domText = domEl?.textContent?.trim();
+    return domText || docTitle;
+  }
+
+  function syncYouTubePageState(): void {
+    if (!isTopFrame || !isYouTubePageUrl(window.location.href)) return;
+    const currentHref = window.location.href;
+    const videoId = extractYouTubeVideoId(currentHref);
+    const rawTitle = videoId ? getYouTubeRawTitle() : '';
+    const cleaned = videoId ? cleanYouTubeTitle(rawTitle) : '';
+    const nextKey = `${videoId ?? ''}|${cleaned}`;
+
+    if (videoId !== lastYouTubeVideoId) {
+      lastYouTubeVideoId = videoId;
+      isExpanded = false;
+      if (ytSyncTimer) clearTimeout(ytSyncTimer);
+      ytSyncTimer = setTimeout(() => {
+        ytSyncTimer = null;
+        syncYouTubePageState();
+      }, 450);
+    }
+
+    if (nextKey === lastYouTubeKey) return;
+    lastYouTubeKey = nextKey;
+
+    void sendMessageSafe({
+      type: 'youtube_page_detected',
+      url: currentHref,
+      pageTitle: rawTitle || undefined,
+    });
+  }
+
   window.addEventListener('message', (event) => {
     if (event.source !== window || !event.data || typeof event.data !== 'object') return;
     const payload = event.data as {
       __ddm_media?: boolean;
+      __ddm_hls_manifest?: boolean;
+      __ddm_yt_nav?: boolean;
       url?: string;
+      text?: string;
+      pageTitle?: string;
       contentType?: string;
       contentLength?: number;
       contentRange?: string;
       source?: string;
     };
+    if (payload.__ddm_yt_nav === true) {
+      syncYouTubePageState();
+    }
     if (payload.__ddm_media === true && typeof payload.url === 'string') {
       reportDetectedMediaUrl({
         url: payload.url,
@@ -137,6 +189,25 @@ function initDolphinContentScript(): void {
         contentLength: payload.contentLength,
         contentRange: payload.contentRange,
         source: payload.source,
+      });
+    }
+    if (
+      payload.__ddm_hls_manifest === true &&
+      typeof payload.url === 'string' &&
+      typeof payload.text === 'string' &&
+      isHttpUrl(payload.url)
+    ) {
+      const manifestKey = `${payload.url}|${payload.text.length}`;
+      if (reportedManifestKeys.has(manifestKey)) return;
+      if (reportedManifestKeys.size > 120) {
+        reportedManifestKeys.clear();
+      }
+      reportedManifestKeys.add(manifestKey);
+      void sendMessageSafe({
+        type: 'hls_manifest_detected',
+        url: payload.url,
+        text: payload.text,
+        pageTitle: payload.pageTitle || document.title || undefined,
       });
     }
   });
@@ -482,7 +553,7 @@ function initDolphinContentScript(): void {
     }
 
     .ddm-card {
-      width: 350px;
+      width: 392px;
       max-width: calc(100vw - 24px);
       background: rgba(15, 23, 42, 0.96);
       backdrop-filter: blur(12px);
@@ -569,6 +640,27 @@ function initDolphinContentScript(): void {
       background: rgba(14, 165, 233, 0.25); color: #7dd3fc;
     }
     .ddm-badge-audio { background: rgba(16, 185, 129, 0.25); color: #6ee7b7; }
+    .ddm-badge-hd {
+      background: rgba(14, 165, 233, 0.28);
+      color: #bae6fd;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+
+    .ddm-audio-pill {
+      display: inline-block;
+      padding: 2px 6px;
+      border-radius: 5px;
+      font-size: 10px;
+      font-weight: 600;
+      background: rgba(16, 185, 129, 0.2);
+      color: #6ee7b7;
+      border: 1px solid rgba(16, 185, 129, 0.3);
+      flex-shrink: 0;
+      max-width: 96px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
 
     .ddm-filename {
       font-size: 12px;
@@ -768,29 +860,77 @@ function initDolphinContentScript(): void {
       top.className = 'ddm-item-top';
 
       const badge = document.createElement('span');
-      badge.className = badgeClassForFormat(item.format);
-      badge.textContent = item.format;
+      if (item.format === 'AUDIO') {
+        badge.className = 'ddm-badge ddm-badge-audio';
+        badge.textContent = item.resolution || item.format;
+      } else if (item.resolution) {
+        badge.className = 'ddm-badge ddm-badge-hd';
+        badge.textContent = item.resolution;
+      } else {
+        badge.className = badgeClassForFormat(item.format);
+        badge.textContent = item.format;
+      }
+      top.append(badge);
+
+      if (item.audioLabel) {
+        const audioPill = document.createElement('span');
+        audioPill.className = 'ddm-audio-pill';
+        audioPill.textContent = item.audioLabel;
+        audioPill.title = `Ses: ${item.audioLabel}`;
+        top.append(audioPill);
+      }
 
       const name = document.createElement('span');
       name.className = 'ddm-filename';
-      name.textContent = item.filename;
-      name.title = item.url;
+      name.textContent = item.displayLabel || item.filename;
+      name.title = `${item.filename}\n${item.url}`;
 
-      top.append(badge, name);
+      top.append(name);
 
       const meta = document.createElement('div');
       meta.className = 'ddm-meta';
       const parts: string[] = [];
-      if (item.quality) parts.push(item.quality);
-      parts.push(formatBytes(item.sizeBytes));
+      if (item.mediaType === 'ytdlp') {
+        parts.push(item.filename);
+      } else if (item.mediaType === 'hls') {
+        parts.push(item.resolution ? 'HLS → MP4' : item.quality || 'HLS → MP4');
+      } else if (item.mediaType === 'dash') {
+        parts.push(item.resolution ? 'DASH → MP4' : item.quality || 'DASH → MP4');
+      } else if (item.quality) {
+        parts.push(item.quality);
+      }
+
+      const durationStr = formatDuration(item.durationSeconds);
+      if (durationStr) {
+        parts.push(durationStr);
+      }
+
+      if (item.sizeBytes !== undefined && item.sizeBytes > 0) {
+        const sizeStr = formatBytes(item.sizeBytes);
+        parts.push(item.isEstimatedSize ? `~${sizeStr}` : sizeStr);
+      } else if (!durationStr && item.mediaType !== 'ytdlp') {
+        parts.push('Stream');
+      }
+
       meta.textContent = parts.join(' • ');
 
       info.append(top, meta);
 
+      const defaultBtnText =
+        item.mediaType === 'ytdlp' && item.quality === 'audio'
+          ? 'İndir (M4A)'
+          : item.mediaType === 'audio'
+            ? 'İndir'
+            : item.format === 'WEBM'
+              ? 'İndir (WEBM)'
+              : item.format === 'MKV'
+                ? 'İndir (MKV)'
+                : 'İndir (MP4)';
+
       const dlBtn = document.createElement('button');
       dlBtn.type = 'button';
       dlBtn.className = 'ddm-dl-btn';
-      dlBtn.textContent = 'İndir';
+      dlBtn.textContent = defaultBtnText;
       dlBtn.addEventListener('click', async () => {
         dlBtn.disabled = true;
         dlBtn.textContent = 'Gönderiliyor...';
@@ -805,7 +945,7 @@ function initDolphinContentScript(): void {
         }
         setTimeout(() => {
           dlBtn.disabled = false;
-          dlBtn.textContent = 'İndir';
+          dlBtn.textContent = defaultBtnText;
         }, 1800);
       });
 
@@ -830,6 +970,7 @@ function initDolphinContentScript(): void {
 
   function startDomObservation(): void {
     scanDomMediaElements();
+    syncYouTubePageState();
     scheduleReposition();
 
     const target = document.body || document.documentElement;
@@ -845,12 +986,26 @@ function initDolphinContentScript(): void {
       });
     }
 
+    if (isTopFrame && isYouTubePageUrl(window.location.href)) {
+      window.addEventListener('yt-navigate-finish', syncYouTubePageState);
+      window.addEventListener('yt-page-data-updated', syncYouTubePageState);
+      window.addEventListener('popstate', syncYouTubePageState);
+      const titleEl = document.querySelector('title');
+      if (titleEl && typeof MutationObserver !== 'undefined') {
+        const titleObserver = new MutationObserver(() => {
+          syncYouTubePageState();
+        });
+        titleObserver.observe(titleEl, { childList: true, characterData: true, subtree: true });
+      }
+    }
+
     window.addEventListener('scroll', scheduleReposition, { capture: true, passive: true });
     window.addEventListener('resize', scheduleReposition, { passive: true });
     document.addEventListener('fullscreenchange', scheduleReposition, { passive: true });
 
     setInterval(() => {
       scanDomMediaElements();
+      syncYouTubePageState();
       if (detectedMedia.length > 0 || !isTopFrame) {
         scheduleReposition();
       }

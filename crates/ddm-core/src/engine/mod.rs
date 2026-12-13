@@ -19,12 +19,17 @@ use crate::protocols::dash::{
 use crate::protocols::detect_protocol;
 use crate::protocols::ftp::{download_ftp, probe_ftp, FtpOptions, FtpProgress};
 use crate::protocols::hls::{
-    download_hls_url, HlsDownloadConfig, HlsProgress, HlsRequestConfig,
+    download_hls_tracks, HlsDownloadConfig, HlsDownloadResult, HlsProgress, HlsRequestConfig,
+};
+use crate::protocols::ytdlp::{
+    download_ytdlp_with_options, is_ytdlp_url, YtdlpProgress,
 };
 use crate::storage::Database;
 use crate::throttle::{calculate_eta, RateLimiter, SpeedTracker};
 use chrono::Utc;
-use http_client::{build_http_client, filename_from_url, probe_url as http_probe_url, ProbeResult};
+use http_client::{
+    apply_auth, build_http_client, filename_from_url, probe_url as http_probe_url, ProbeResult,
+};
 use segmenter::{run_segment_worker, SegmentTable, WorkerContext, MAX_CONNECTIONS, MIN_SPLIT_SIZE};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -195,7 +200,15 @@ impl DownloadEngine {
         if Protocol::from_str_name(parsed.scheme()).is_none() {
             return Err(DdmError::ProtocolUnsupported(parsed.scheme().to_string()));
         }
-        let protocol = detect_protocol(&req.url, None);
+        let protocol = req
+            .protocol
+            .unwrap_or_else(|| detect_protocol(&req.url, None));
+        let audio_url = req
+            .audio_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
 
         let settings = self.db.get_settings()?;
         let explicit_name = req
@@ -205,9 +218,22 @@ impl DownloadEngine {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
 
-        let filename = explicit_name
+        let raw_filename = explicit_name
             .clone()
             .unwrap_or_else(|| filename_from_url(&req.url));
+        let is_ytdlp = is_ytdlp_url(&req.url)
+            || header_value_ci(&req.headers, "X-DDM-Media-Type")
+                .is_some_and(|s| s.eq_ignore_ascii_case("ytdlp"));
+        let ytdlp_quality = header_value_ci(&req.headers, "X-DDM-Quality");
+        let filename = if is_ytdlp {
+            normalize_ytdlp_filename(&raw_filename, ytdlp_quality.as_deref())
+        } else {
+            match protocol {
+                Protocol::Hls => ensure_mp4_filename(&raw_filename, &[".m3u8", ".m3u", ".txt"]),
+                Protocol::Dash => ensure_mp4_filename(&raw_filename, &[".mpd", ".txt"]),
+                _ => raw_filename,
+            }
+        };
 
         let matched_cat = self.db.match_category_for_filename(&filename).ok();
         let category_id = req
@@ -227,6 +253,7 @@ impl DownloadEngine {
         let task = DownloadTask {
             id,
             url: req.url,
+            audio_url,
             final_url: None,
             filename,
             destination_dir,
@@ -634,6 +661,12 @@ impl DownloadEngine {
             .copied()
             .unwrap_or(settings.duplicate_policy);
 
+        if is_ytdlp_task(&task) {
+            self.execute_ytdlp_task(task, settings, policy, cancel, stop_reason, runtime)
+                .await;
+            return;
+        }
+
         match task.protocol {
             Protocol::Http | Protocol::Https => {
                 self.execute_http_task(
@@ -749,18 +782,58 @@ impl DownloadEngine {
             url_pool.rotate_left(preferred_url_idx);
         }
 
-        // Upgrade HTTP/HTTPS URLs whose Content-Type or final URL indicates HLS or DASH.
+        let saved_segments = self.db.get_segments_for_task(task.id).unwrap_or_default();
+
+        // Upgrade HTTP/HTTPS URLs whose Content-Type, final URL, or #EXTM3U header indicates HLS or DASH.
         let detected = detect_protocol(&probe.final_url, probe.mime_type.as_deref());
-        if matches!(detected, Protocol::Hls | Protocol::Dash) {
-            task.protocol = detected;
+        let sniffed_hls = if !matches!(detected, Protocol::Hls | Protocol::Dash)
+            && saved_segments.is_empty()
+            && task.downloaded_bytes == 0
+            && is_potential_hls_probe(&probe, &task.filename)
+        {
+            match sniff_hls_manifest(&client, &probe.final_url, task.auth.as_ref(), &cancel).await {
+                Ok(is_hls) => is_hls,
+                Err(DdmError::Cancelled) => {
+                    self.handle_cancellation(&mut task, &stop_reason, None, None)
+                        .await;
+                    return;
+                }
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+
+        let effective_protocol = if sniffed_hls {
+            Protocol::Hls
+        } else {
+            detected
+        };
+
+        if matches!(effective_protocol, Protocol::Hls | Protocol::Dash) {
+            task.protocol = effective_protocol;
             task.final_url = Some(probe.final_url.clone());
             task.mime_type = probe.mime_type.clone();
             if !explicit_filename && !probe.filename.is_empty() {
-                task.filename = probe.filename.clone();
+                task.filename = match effective_protocol {
+                    Protocol::Hls => {
+                        ensure_mp4_filename(&probe.filename, &[".m3u8", ".m3u", ".txt"])
+                    }
+                    Protocol::Dash => ensure_mp4_filename(&probe.filename, &[".mpd", ".txt"]),
+                    _ => probe.filename.clone(),
+                };
+            } else {
+                task.filename = match effective_protocol {
+                    Protocol::Hls => {
+                        ensure_mp4_filename(&task.filename, &[".m3u8", ".m3u", ".txt"])
+                    }
+                    Protocol::Dash => ensure_mp4_filename(&task.filename, &[".mpd", ".txt"]),
+                    _ => task.filename.clone(),
+                };
             }
             task.updated_at = Utc::now();
             let _ = self.db.update_download(&task);
-            match detected {
+            match effective_protocol {
                 Protocol::Hls => {
                     self.execute_hls_task(task, settings, policy, cancel, stop_reason, runtime)
                         .await;
@@ -773,8 +846,6 @@ impl DownloadEngine {
             }
             return;
         }
-
-        let saved_segments = self.db.get_segments_for_task(task.id).unwrap_or_default();
 
         // Update filename from probe only on initial discovery (never rename mid-resume).
         if !explicit_filename
@@ -994,7 +1065,7 @@ impl DownloadEngine {
             return;
         }
 
-        let output_filename = ensure_mp4_filename(&task.filename, &[".m3u8", ".m3u"]);
+        let output_filename = ensure_mp4_filename(&task.filename, &[".m3u8", ".m3u", ".txt"]);
         match resolve_destination_path(&task.destination_dir, &output_filename, policy) {
             Ok(ResolvedDestination::Skip(existing)) => {
                 self.complete_skipped_task(&mut task, &runtime, existing, None);
@@ -1045,7 +1116,15 @@ impl DownloadEngine {
         self.transition_status(&mut task, &runtime, DownloadStatus::Downloading);
 
         let target_url = task.final_url.as_deref().unwrap_or(&task.url).to_string();
-        let hls_res = match download_hls_url(&target_url, None, &hls_cfg, cancel.clone()).await {
+        let dual_res = match download_hls_tracks(
+            &target_url,
+            task.audio_url.as_deref(),
+            None,
+            &hls_cfg,
+            cancel.clone(),
+        )
+        .await
+        {
             Ok(res) => res,
             Err(DdmError::Cancelled) => {
                 self.handle_media_cancellation(&mut task, &stop_reason, &runtime, &temp_dir)
@@ -1070,10 +1149,12 @@ impl DownloadEngine {
             return;
         }
 
-        task.downloaded_bytes = hls_res.total_bytes;
+        let total_dl = dual_res.video.total_bytes
+            + dual_res.audio.as_ref().map_or(0, |a| a.total_bytes);
+        task.downloaded_bytes = total_dl;
         let _ = self
             .db
-            .update_download_progress(task.id, hls_res.total_bytes, Some(hls_res.total_bytes));
+            .update_download_progress(task.id, total_dl, Some(total_dl));
         self.transition_status(&mut task, &runtime, DownloadStatus::Merging);
 
         let target_path =
@@ -1091,44 +1172,67 @@ impl DownloadEngine {
             };
 
         let temp_merged = temp_dir.join("merged.mp4");
-        let remux_res = if detect_ffmpeg(settings.ffmpeg_path.as_deref()).is_ok() {
-            let ffmpeg_res = if let Some(init_path) = hls_res.init_segment_paths.first() {
-                concat_hls_fmp4(
-                    settings.ffmpeg_path.as_deref(),
-                    init_path,
-                    &hls_res.segment_paths,
-                    &temp_merged,
-                )
-                .await
-            } else {
-                concat_hls_segments(
-                    settings.ffmpeg_path.as_deref(),
-                    &hls_res.segment_paths,
-                    &temp_merged,
-                )
-                .await
-            };
+        let remux_res = if let Some(audio_res) = &dual_res.audio {
+            let video_tmp = temp_dir.join("video.mp4");
+            let audio_tmp = temp_dir.join("audio.mp4");
 
-            match ffmpeg_res {
-                Ok(_) => Ok(()),
-                Err(err) => {
-                    tracing::warn!(
-                        task_id = %task.id,
-                        "ffmpeg HLS remux failed ({err}); falling back to raw concatenation"
-                    );
-                    raw_concat_files(
-                        &hls_res.init_segment_paths,
-                        &hls_res.segment_paths,
-                        &temp_merged,
-                    )
-                    .await
+            if let Err(err) = remux_hls_stream(
+                settings.ffmpeg_path.as_deref(),
+                &dual_res.video,
+                &video_tmp,
+                task.id,
+            )
+            .await
+            {
+                self.fail_task(&mut task, err, false);
+                return;
+            }
+
+            if detect_ffmpeg(settings.ffmpeg_path.as_deref()).is_ok() {
+                match remux_hls_stream(
+                    settings.ffmpeg_path.as_deref(),
+                    audio_res,
+                    &audio_tmp,
+                    task.id,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        match mux_video_audio(
+                            settings.ffmpeg_path.as_deref(),
+                            &video_tmp,
+                            &audio_tmp,
+                            &temp_merged,
+                        )
+                        .await
+                        {
+                            Ok(_) => Ok(()),
+                            Err(err) => {
+                                tracing::warn!(
+                                    task_id = %task.id,
+                                    "ffmpeg HLS video+audio mux failed ({err}); falling back to video track"
+                                );
+                                move_or_copy_file(&video_tmp, &temp_merged).await
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            task_id = %task.id,
+                            "ffmpeg HLS audio remux failed ({err}); falling back to video track"
+                        );
+                        move_or_copy_file(&video_tmp, &temp_merged).await
+                    }
                 }
+            } else {
+                move_or_copy_file(&video_tmp, &temp_merged).await
             }
         } else {
-            raw_concat_files(
-                &hls_res.init_segment_paths,
-                &hls_res.segment_paths,
+            remux_hls_stream(
+                settings.ffmpeg_path.as_deref(),
+                &dual_res.video,
                 &temp_merged,
+                task.id,
             )
             .await
         };
@@ -1155,7 +1259,7 @@ impl DownloadEngine {
         let final_size = tokio::fs::metadata(&target_path)
             .await
             .map(|m| m.len())
-            .unwrap_or(hls_res.total_bytes);
+            .unwrap_or(total_dl);
         self.complete_task_with_output(&mut task, &runtime, target_path, final_size);
     }
 
@@ -1177,7 +1281,7 @@ impl DownloadEngine {
             return;
         }
 
-        let output_filename = ensure_mp4_filename(&task.filename, &[".mpd"]);
+        let output_filename = ensure_mp4_filename(&task.filename, &[".mpd", ".txt"]);
         match resolve_destination_path(&task.destination_dir, &output_filename, policy) {
             Ok(ResolvedDestination::Skip(existing)) => {
                 self.complete_skipped_task(&mut task, &runtime, existing, None);
@@ -1379,6 +1483,118 @@ impl DownloadEngine {
             .await
             .map(|m| m.len())
             .unwrap_or(total_dl);
+        self.complete_task_with_output(&mut task, &runtime, target_path, final_size);
+    }
+
+    async fn execute_ytdlp_task(
+        &self,
+        mut task: DownloadTask,
+        settings: AppSettings,
+        policy: DuplicatePolicy,
+        cancel: CancellationToken,
+        stop_reason: Arc<StdMutex<Option<StopReason>>>,
+        runtime: Arc<StdMutex<TaskRuntimeState>>,
+    ) {
+        if task.status != DownloadStatus::Connecting {
+            self.transition_status(&mut task, &runtime, DownloadStatus::Connecting);
+        }
+
+        if let Err(err) = tokio::fs::create_dir_all(&task.destination_dir).await {
+            self.fail_task(&mut task, DdmError::Io(err), false);
+            return;
+        }
+
+        let quality = header_value_ci(&task.headers, "X-DDM-Quality");
+        let output_filename = normalize_ytdlp_filename(&task.filename, quality.as_deref());
+        let target_path =
+            match resolve_destination_path(&task.destination_dir, &output_filename, policy) {
+                Ok(ResolvedDestination::Skip(existing)) => {
+                    self.complete_skipped_task(&mut task, &runtime, existing, None);
+                    return;
+                }
+                Ok(ResolvedDestination::Write(p)) => p,
+                Err(err) => {
+                    self.fail_task(&mut task, err, false);
+                    return;
+                }
+            };
+
+        let temp_dir = ytdlp_temp_dir(&settings, task.id);
+        let temp_output = temp_dir.join(&output_filename);
+
+        {
+            let mut rt = runtime.lock().expect("runtime mutex poisoned");
+            rt.downloaded_counter.store(0, Ordering::Relaxed);
+            rt.last_sampled_bytes = 0;
+            rt.speed_tracker.reset();
+        }
+        self.transition_status(&mut task, &runtime, DownloadStatus::Downloading);
+
+        let runtime_cb = Arc::clone(&runtime);
+        let db_cb = Arc::clone(&self.db);
+        let tx_cb = self.event_tx.clone();
+        let task_id = task.id;
+        let on_progress = Arc::new(move |prog: YtdlpProgress| {
+            emit_ytdlp_progress(&runtime_cb, &db_cb, &tx_cb, task_id, prog);
+        });
+
+        let target_url = task.final_url.as_deref().unwrap_or(&task.url).to_string();
+        let ytdlp_res = download_ytdlp_with_options(
+            &target_url,
+            &temp_output,
+            quality.as_deref(),
+            settings.ffmpeg_path.as_deref(),
+            &task.headers,
+            task.user_agent.as_deref(),
+            task.referer.as_deref(),
+            task.cookies.as_deref(),
+            cancel.clone(),
+            Some(on_progress),
+        )
+        .await;
+
+        let final_size = match ytdlp_res {
+            Ok(sz) => sz,
+            Err(DdmError::Cancelled) => {
+                self.handle_media_cancellation(&mut task, &stop_reason, &runtime, &temp_dir)
+                    .await;
+                return;
+            }
+            Err(err) => {
+                if cancel.is_cancelled() {
+                    self.handle_media_cancellation(&mut task, &stop_reason, &runtime, &temp_dir)
+                        .await;
+                    return;
+                }
+                let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+                let retryable = is_error_retryable(&err);
+                self.fail_task(&mut task, err, retryable);
+                return;
+            }
+        };
+
+        if cancel.is_cancelled() {
+            self.handle_media_cancellation(&mut task, &stop_reason, &runtime, &temp_dir)
+                .await;
+            return;
+        }
+
+        if let Err(err) = self
+            .verify_optional_checksum(&mut task, &runtime, &settings, &temp_output)
+            .await
+        {
+            let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+            self.fail_task(&mut task, err, false);
+            return;
+        }
+
+        if let Err(err) = move_or_copy_file(&temp_output, &target_path).await {
+            let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+            self.fail_task(&mut task, err, false);
+            return;
+        }
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+
         self.complete_task_with_output(&mut task, &runtime, target_path, final_size);
     }
 
@@ -1991,12 +2207,65 @@ fn dash_temp_dir(settings: &AppSettings, task_id: Uuid) -> PathBuf {
     settings.temp_dir.join(format!("dash_{task_id}"))
 }
 
+fn ytdlp_temp_dir(settings: &AppSettings, task_id: Uuid) -> PathBuf {
+    settings.temp_dir.join(format!("ytdlp_{task_id}"))
+}
+
 fn protocol_temp_dir(settings: &AppSettings, task: &DownloadTask) -> Option<PathBuf> {
+    if is_ytdlp_task(task) {
+        return Some(ytdlp_temp_dir(settings, task.id));
+    }
     match task.protocol {
         Protocol::Hls => Some(hls_temp_dir(settings, task.id)),
         Protocol::Dash => Some(dash_temp_dir(settings, task.id)),
         _ => None,
     }
+}
+
+fn is_ytdlp_task(task: &DownloadTask) -> bool {
+    is_ytdlp_url(&task.url)
+        || header_value_ci(&task.headers, "X-DDM-Media-Type")
+            .is_some_and(|s| s.eq_ignore_ascii_case("ytdlp"))
+}
+
+fn header_value_ci(headers: &HashMap<String, String>, target: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(target))
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn normalize_ytdlp_filename(filename: &str, quality: Option<&str>) -> String {
+    let trimmed = filename.trim();
+    let is_audio = quality.is_some_and(|q| q.trim().eq_ignore_ascii_case("audio"));
+    let target_ext = if is_audio { "m4a" } else { "mp4" };
+
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("watch") || trimmed.eq_ignore_ascii_case("download") {
+        return if is_audio {
+            "audio.m4a".to_string()
+        } else {
+            "video.mp4".to_string()
+        };
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(&format!(".{target_ext}")) {
+        return trimmed.to_string();
+    }
+    for bad in [".txt", ".m3u8", ".m3u", ".mpd", ".html", ".htm", ".webm"] {
+        if lower.ends_with(bad) {
+            let stem = trimmed[..trimmed.len() - bad.len()].trim_end_matches('.');
+            if stem.is_empty() {
+                return format!("media.{target_ext}");
+            }
+            return format!("{stem}.{target_ext}");
+        }
+    }
+    if Path::new(trimmed).extension().is_none() {
+        return format!("{trimmed}.{target_ext}");
+    }
+    trimmed.to_string()
 }
 
 fn ensure_mp4_filename(filename: &str, manifest_exts: &[&str]) -> String {
@@ -2090,6 +2359,46 @@ fn emit_direct_progress(
     }));
 }
 
+fn emit_ytdlp_progress(
+    runtime: &Arc<StdMutex<TaskRuntimeState>>,
+    db: &Arc<Database>,
+    event_tx: &broadcast::Sender<DownloadEvent>,
+    task_id: Uuid,
+    prog: YtdlpProgress,
+) {
+    {
+        let mut rt = runtime.lock().expect("runtime mutex poisoned");
+        rt.downloaded_counter
+            .store(prog.downloaded_bytes, Ordering::Relaxed);
+        if prog.total_bytes.is_some() {
+            rt.total_bytes = prog.total_bytes;
+        }
+    }
+    let _ = db.update_download_progress(task_id, prog.downloaded_bytes, prog.total_bytes);
+    let percent = prog.total_bytes.map(|total| {
+        if total == 0 {
+            100.0
+        } else {
+            ((prog.downloaded_bytes as f64 / total as f64) * 100.0).min(100.0)
+        }
+    });
+    let eta = prog
+        .eta_seconds
+        .or_else(|| calculate_eta(prog.downloaded_bytes, prog.total_bytes, prog.speed_bps));
+    let _ = event_tx.send(DownloadEvent::Progress(TaskProgressSnapshot {
+        task_id,
+        status: DownloadStatus::Downloading,
+        downloaded_bytes: prog.downloaded_bytes,
+        total_bytes: prog.total_bytes,
+        speed_bps: prog.speed_bps,
+        eta_seconds: eta,
+        percent,
+        active_segments: 1,
+        segments: Vec::new(),
+        timestamp: Utc::now(),
+    }));
+}
+
 async fn raw_concat_files(
     init_paths: &[PathBuf],
     segment_paths: &[PathBuf],
@@ -2123,4 +2432,110 @@ async fn move_or_copy_file(src: &Path, dst: &Path) -> DdmResult<()> {
             Ok(())
         }
     }
+}
+
+async fn remux_hls_stream(
+    ffmpeg_path: Option<&Path>,
+    res: &HlsDownloadResult,
+    output_path: &Path,
+    task_id: Uuid,
+) -> DdmResult<()> {
+    if detect_ffmpeg(ffmpeg_path).is_ok() {
+        let ffmpeg_res = if let Some(init_path) = res.init_segment_paths.first() {
+            concat_hls_fmp4(ffmpeg_path, init_path, &res.segment_paths, output_path).await
+        } else {
+            concat_hls_segments(ffmpeg_path, &res.segment_paths, output_path).await
+        };
+
+        match ffmpeg_res {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                tracing::warn!(
+                    task_id = %task_id,
+                    "ffmpeg HLS remux failed ({err}); falling back to raw concatenation"
+                );
+                raw_concat_files(&res.init_segment_paths, &res.segment_paths, output_path).await
+            }
+        }
+    } else {
+        raw_concat_files(&res.init_segment_paths, &res.segment_paths, output_path).await
+    }
+}
+
+fn is_potential_hls_probe(probe: &ProbeResult, task_filename: &str) -> bool {
+    if probe.total_size.is_some_and(|sz| sz > 2 * 1024 * 1024) {
+        return false;
+    }
+
+    let mime_ok = match probe.mime_type.as_deref() {
+        None => true,
+        Some(m) => {
+            let lower = m.trim().to_ascii_lowercase();
+            lower.starts_with("text/")
+                || lower == "application/octet-stream"
+                || lower.contains("mpegurl")
+                || lower.contains("m3u")
+        }
+    };
+    if !mime_ok {
+        return false;
+    }
+
+    let check_name = |s: &str| {
+        let lower = s.trim().to_ascii_lowercase();
+        lower.ends_with(".txt")
+            || lower.ends_with(".m3u8")
+            || lower.ends_with(".m3u")
+            || !lower.contains('.')
+    };
+
+    if probe
+        .mime_type
+        .as_deref()
+        .is_some_and(|m| m.trim().to_ascii_lowercase().starts_with("text/"))
+    {
+        return true;
+    }
+
+    check_name(&probe.filename) || check_name(task_filename)
+}
+
+async fn sniff_hls_manifest(
+    client: &reqwest::Client,
+    url: &str,
+    auth: Option<&AuthConfig>,
+    cancel: &CancellationToken,
+) -> DdmResult<bool> {
+    let req = apply_auth(
+        client
+            .get(url)
+            .header(reqwest::header::RANGE, "bytes=0-127"),
+        auth,
+    );
+
+    let mut resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(DdmError::Cancelled),
+        res = req.send() => res?,
+    };
+
+    if !resp.status().is_success() {
+        return Ok(false);
+    }
+
+    let mut prefix = Vec::with_capacity(128);
+    while prefix.len() < 128 {
+        let chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(DdmError::Cancelled),
+            res = resp.chunk() => res?,
+        };
+        let Some(bytes) = chunk else { break };
+        let take = bytes.len().min(128 - prefix.len());
+        prefix.extend_from_slice(&bytes[..take]);
+    }
+
+    let text = String::from_utf8_lossy(&prefix);
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    Ok(trimmed.starts_with("#EXTM3U"))
 }

@@ -71,6 +71,7 @@ export type DuplicatePolicy = "auto_rename" | "overwrite" | "skip" | "prompt";
 export interface DownloadTask {
   id: string;
   url: string;
+  audio_url?: string | null;
   final_url: string | null;
   filename: string;
   destination_dir: string;
@@ -151,6 +152,8 @@ export interface AppSettings {
 
 export interface NewDownloadRequest {
   url: string;
+  protocol?: Protocol | null;
+  audio_url?: string | null;
   filename: string | null;
   destination_dir: string | null;
   category_id: string | null;
@@ -285,6 +288,7 @@ export interface BrowserDownloadPayload {
   cookies: string | null;
   headers: Record<string, string>;
   media_type: string | null;
+  audio_url?: string | null;
   quality: string | null;
   show_dialog: boolean | null;
   page_title: string | null;
