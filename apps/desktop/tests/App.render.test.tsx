@@ -3,6 +3,8 @@ import React from "react";
 import { renderToString } from "react-dom/server";
 import App from "../src/App";
 import { ddmApi } from "../src/api/tauri";
+import { StandaloneFileInfoWindow } from "../src/components/StandaloneFileInfoWindow";
+import { StandaloneProgressWindow } from "../src/components/StandaloneProgressWindow";
 import { useDdmStore } from "../src/stores/useDdmStore";
 
 const ORIGINAL_USE_SYNC_EXTERNAL_STORE = React.useSyncExternalStore;
@@ -250,5 +252,62 @@ describe("Dolphin Download Manager UI render checks", () => {
     }
 
     expect(checkedCount).toBeGreaterThan(50);
+  });
+
+  it("renders StandaloneFileInfoWindow cleanly in populated, loading, and missing states", () => {
+    const htmlLoaded = renderToString(
+      <StandaloneFileInfoWindow
+        token="demo"
+        initialPayload={{
+          url: "https://cdn.example.com/streams/master.m3u8",
+          filename: "sample-stream.mp4",
+          referer: "https://example.com/watch",
+          user_agent: "Mozilla/5.0",
+          cookies: "session=abc",
+          headers: {},
+          media_type: "hls",
+          quality: "1080p",
+          show_dialog: true,
+          page_title: "Sample Stream",
+        }}
+      />,
+    );
+    expect(htmlLoaded).toContain("sample-stream.mp4");
+    expect(htmlLoaded).toContain("HLS");
+    expect(htmlLoaded).toContain("1080p");
+    expect(htmlLoaded).toContain("İndirmeyi Başlat");
+    expect(htmlLoaded).toContain("Sonra İndir");
+    expect(htmlLoaded).toContain("İptal");
+
+    const htmlMissing = renderToString(
+      <StandaloneFileInfoWindow token="missing" initialPayload={null} />,
+    );
+    expect(htmlMissing).toContain("İndirme bilgisi bulunamadı");
+
+    const htmlLoading = renderToString(<StandaloneFileInfoWindow token="pending" />);
+    expect(htmlLoading).toContain("İndirme bilgileri hazırlanıyor");
+  });
+
+  it("renders StandaloneProgressWindow cleanly for downloading and completed tasks", async () => {
+    const tasks = await ddmApi.listDownloads();
+    const activeTask = tasks.find((t) => t.status === "downloading");
+    const completedTask = tasks.find((t) => t.status === "completed");
+    expect(activeTask).toBeDefined();
+    expect(completedTask).toBeDefined();
+
+    const activeHtml = renderToString(
+      <StandaloneProgressWindow taskId={activeTask!.id} initialTask={activeTask!} />,
+    );
+    expect(activeHtml).toContain(activeTask!.filename);
+    expect(activeHtml).toContain("Duraklat");
+    expect(activeHtml).toContain("İptal Et");
+
+    const completedHtml = renderToString(
+      <StandaloneProgressWindow taskId={completedTask!.id} initialTask={completedTask!} />,
+    );
+    expect(completedHtml).toContain(completedTask!.filename);
+    expect(completedHtml).toContain("Dosyayı Aç");
+    expect(completedHtml).toContain("Klasörü Aç");
+    expect(completedHtml).toContain("Kapat");
   });
 });

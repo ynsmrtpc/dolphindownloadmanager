@@ -1,6 +1,7 @@
 use ddm_core::engine::DownloadEngine;
+use ddm_core::media::find_ffmpeg;
 use ddm_core::models::{
-    ChecksumAlgo, DownloadEvent, DownloadStatus, DuplicatePolicy, NewDownloadRequest,
+    ChecksumAlgo, DownloadEvent, DownloadStatus, DuplicatePolicy, NewDownloadRequest, Protocol,
 };
 use ddm_core::storage::Database;
 use sha2::{Digest, Sha256};
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -661,4 +662,411 @@ async fn g_duplicate_filename_policies() {
     engine.shutdown().await;
     server_handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn spawn_route_http_server(
+    routes: HashMap<String, (String, Vec<u8>)>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let routes = Arc::new(routes);
+
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let routes = Arc::clone(&routes);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = match stream.read(&mut buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                if let Some((ct, body)) = routes.get(path) {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                } else {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+
+    (base_url, handle)
+}
+
+async fn spawn_engine_mock_ftp_server(
+    payload: Vec<u8>,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let payload = payload.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let _ = w.write_all(b"220 DDM Mock FTP\r\n").await;
+                let mut rest_offset: usize = 0;
+                let mut pending_data_listener: Option<TcpListener> = None;
+
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd_line = line.trim_end_matches(['\r', '\n']);
+                    let (cmd, arg) = cmd_line
+                        .split_once(' ')
+                        .map(|(c, a)| (c.to_ascii_uppercase(), a.trim()))
+                        .unwrap_or_else(|| (cmd_line.to_ascii_uppercase(), ""));
+
+                    match cmd.as_str() {
+                        "USER" => {
+                            let _ = w.write_all(b"331 Password required\r\n").await;
+                        }
+                        "PASS" => {
+                            let _ = w.write_all(b"230 Login successful\r\n").await;
+                        }
+                        "TYPE" => {
+                            let _ = w.write_all(b"200 Binary mode\r\n").await;
+                        }
+                        "SIZE" => {
+                            let resp = format!("213 {}\r\n", payload.len());
+                            let _ = w.write_all(resp.as_bytes()).await;
+                        }
+                        "MDTM" => {
+                            let _ = w.write_all(b"213 20260115123045\r\n").await;
+                        }
+                        "REST" => {
+                            rest_offset = arg.parse::<usize>().unwrap_or(0);
+                            let resp = format!("350 Restarting at {rest_offset}\r\n");
+                            let _ = w.write_all(resp.as_bytes()).await;
+                        }
+                        "EPSV" => {
+                            let dl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                            let port = dl.local_addr().unwrap().port();
+                            pending_data_listener = Some(dl);
+                            let resp =
+                                format!("229 Entering Extended Passive Mode (|||{port}|)\r\n");
+                            let _ = w.write_all(resp.as_bytes()).await;
+                        }
+                        "RETR" => {
+                            let Some(dl) = pending_data_listener.take() else {
+                                let _ = w.write_all(b"425 Use PASV first\r\n").await;
+                                continue;
+                            };
+                            let _ = w.write_all(b"150 Opening BINARY connection\r\n").await;
+                            if let Ok((mut data_sock, _)) = dl.accept().await {
+                                let slice = if rest_offset <= payload.len() {
+                                    &payload[rest_offset..]
+                                } else {
+                                    &[]
+                                };
+                                let _ = data_sock.write_all(slice).await;
+                                let _ = data_sock.shutdown().await;
+                            }
+                            rest_offset = 0;
+                            let _ = w.write_all(b"226 Transfer complete\r\n").await;
+                        }
+                        "QUIT" => {
+                            let _ = w.write_all(b"221 Goodbye\r\n").await;
+                            break;
+                        }
+                        _ => {
+                            let _ = w.write_all(b"500 Unknown command\r\n").await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    (addr, handle)
+}
+
+#[tokio::test]
+async fn h_hls_m3u8_end_to_end_download_and_remux() {
+    let dir = temp_test_dir("hls_e2e");
+    let seg_temp = dir.join("temp_segments");
+    let db = fast_retry_db(&dir);
+    let mut settings = db.get_settings().unwrap();
+    settings.temp_dir = seg_temp.clone();
+    db.save_settings(&settings).unwrap();
+
+    let mut routes = HashMap::new();
+    let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=160x120\n720p.m3u8\n";
+    let media = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:0.5,\nseg0.ts\n#EXTINF:0.5,\nseg1.ts\n#EXT-X-ENDLIST\n";
+    routes.insert(
+        "/master.m3u8".into(),
+        ("application/vnd.apple.mpegurl".into(), master.as_bytes().to_vec()),
+    );
+    routes.insert(
+        "/720p.m3u8".into(),
+        ("application/vnd.apple.mpegurl".into(), media.as_bytes().to_vec()),
+    );
+
+    let has_ffmpeg = if let Some(ffmpeg) = find_ffmpeg(None) {
+        for (idx, route) in ["/seg0.ts", "/seg1.ts"].iter().enumerate() {
+            let ts_path = dir.join(format!("src_{idx}.ts"));
+            let out = tokio::process::Command::new(&ffmpeg)
+                .args([
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=blue:s=160x120:d=0.5",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=0.5",
+                    "-c:v",
+                    "mpeg2video",
+                    "-c:a",
+                    "aac",
+                    ts_path.to_str().unwrap(),
+                ])
+                .output()
+                .await
+                .unwrap();
+            assert!(out.status.success());
+            let bytes = std::fs::read(&ts_path).unwrap();
+            let _ = std::fs::remove_file(&ts_path);
+            routes.insert((*route).into(), ("video/mp2t".into(), bytes));
+        }
+        true
+    } else {
+        routes.insert("/seg0.ts".into(), ("video/mp2t".into(), b"TS_SEG_0|".to_vec()));
+        routes.insert("/seg1.ts".into(), ("video/mp2t".into(), b"TS_SEG_1".to_vec()));
+        false
+    };
+
+    let (base_url, server_handle) = spawn_route_http_server(routes).await;
+    let engine = DownloadEngine::new(Arc::clone(&db));
+    let mut rx = engine.subscribe();
+
+    let mut req = NewDownloadRequest::new(format!("{base_url}/master.m3u8"));
+    req.destination_dir = Some(dir.clone());
+    req.start_immediately = false;
+
+    let task = engine.add_download(req).await.unwrap();
+    assert_eq!(task.protocol, Protocol::Hls);
+
+    engine.start_download(task.id).await.unwrap();
+
+    let mut saw_merging = false;
+    let mut saw_progress = false;
+    let deadline = tokio::time::sleep(Duration::from_secs(15));
+    tokio::pin!(deadline);
+
+    let (output_path, total_bytes) = loop {
+        tokio::select! {
+            _ = &mut deadline => panic!("timed out waiting for HLS TaskCompleted"),
+            msg = rx.recv() => match msg {
+                Ok(DownloadEvent::StatusChanged { task_id, new_status: DownloadStatus::Merging, .. }) if task_id == task.id => {
+                    saw_merging = true;
+                }
+                Ok(DownloadEvent::Progress(snap)) if snap.task_id == task.id => {
+                    saw_progress = true;
+                }
+                Ok(DownloadEvent::TaskCompleted { task_id, output_path, total_bytes }) if task_id == task.id => {
+                    break (output_path, total_bytes);
+                }
+                Ok(DownloadEvent::TaskFailed { task_id, error, .. }) if task_id == task.id => {
+                    panic!("HLS download failed: {error}");
+                }
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(e) => panic!("event channel closed: {e}"),
+            }
+        }
+    };
+
+    assert!(saw_merging, "expected DownloadStatus::Merging event");
+    assert!(saw_progress, "expected DownloadEvent::Progress event");
+    assert_eq!(
+        output_path.extension().and_then(|e| e.to_str()),
+        Some("mp4"),
+        "expected .m3u8 filename to be remuxed to .mp4: {}",
+        output_path.display()
+    );
+    assert!(output_path.exists());
+    assert!(total_bytes > 0);
+
+    let final_bytes = std::fs::read(&output_path).unwrap();
+    assert_eq!(final_bytes.len() as u64, total_bytes);
+    if has_ffmpeg {
+        assert!(final_bytes.len() > 1000);
+        assert!(
+            final_bytes.windows(4).any(|w| w == b"ftyp"),
+            "expected valid MP4 ftyp box in remuxed output"
+        );
+    } else {
+        assert_eq!(final_bytes, b"TS_SEG_0|TS_SEG_1");
+    }
+
+    assert!(
+        !seg_temp.join(format!("hls_{}", task.id)).exists(),
+        "expected temp HLS segment dir to be cleaned up"
+    );
+
+    let saved = db.get_download(task.id).unwrap().unwrap();
+    assert_eq!(saved.status, DownloadStatus::Completed);
+    assert_eq!(saved.filename, "master.mp4");
+
+    engine.shutdown().await;
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn i_hls_fallback_raw_concat_and_dash_and_ftp_through_engine() {
+    // 1. HLS fallback when ffmpeg is unavailable
+    {
+        let dir = temp_test_dir("hls_fallback");
+        let seg_temp = dir.join("temp_segments");
+        let db = fast_retry_db(&dir);
+        let mut settings = db.get_settings().unwrap();
+        settings.temp_dir = seg_temp.clone();
+        settings.ffmpeg_path = Some(PathBuf::from("/nonexistent/ddm/missing_ffmpeg"));
+        db.save_settings(&settings).unwrap();
+
+        let mut routes = HashMap::new();
+        let media = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\ns0.m4s\n#EXTINF:2.0,\ns1.m4s\n#EXT-X-ENDLIST\n";
+        routes.insert(
+            "/stream.m3u8".into(),
+            ("application/vnd.apple.mpegurl".into(), media.as_bytes().to_vec()),
+        );
+        routes.insert("/init.mp4".into(), ("video/mp4".into(), b"INIT|".to_vec()));
+        routes.insert("/s0.m4s".into(), ("video/mp4".into(), b"PART0|".to_vec()));
+        routes.insert("/s1.m4s".into(), ("video/mp4".into(), b"PART1".to_vec()));
+
+        let (base_url, server_handle) = spawn_route_http_server(routes).await;
+        let engine = DownloadEngine::new(Arc::clone(&db));
+        let mut rx = engine.subscribe();
+
+        let mut req = NewDownloadRequest::new(format!("{base_url}/stream.m3u8"));
+        req.destination_dir = Some(dir.clone());
+        req.filename = Some("clip.m3u8".to_string());
+        let task = engine.add_download(req).await.unwrap();
+        assert_eq!(task.protocol, Protocol::Hls);
+
+        match wait_for_terminal_event(&mut rx, task.id, 10).await {
+            DownloadEvent::TaskCompleted { output_path, .. } => {
+                assert_eq!(output_path, dir.join("clip.mp4"));
+                assert_eq!(std::fs::read(&output_path).unwrap(), b"INIT|PART0|PART1");
+            }
+            other => panic!("expected TaskCompleted for HLS fallback, got {other:?}"),
+        }
+
+        engine.shutdown().await;
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 2. DASH (.mpd) end-to-end through DownloadEngine
+    {
+        let dir = temp_test_dir("dash_e2e");
+        let seg_temp = dir.join("temp_segments");
+        let db = fast_retry_db(&dir);
+        let mut settings = db.get_settings().unwrap();
+        settings.temp_dir = seg_temp;
+        settings.ffmpeg_path = Some(PathBuf::from("/nonexistent/ddm/missing_ffmpeg"));
+        db.save_settings(&settings).unwrap();
+
+        let mpd = r#"<MPD type="static" mediaPresentationDuration="PT4S">
+  <Period>
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" initialization="v/init.mp4" media="v/$Number$.m4s">
+        <SegmentTimeline><S t="0" d="2000" r="1"/></SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v720" bandwidth="2000000" width="1280" height="720"/>
+    </AdaptationSet>
+    <AdaptationSet contentType="audio" mimeType="audio/mp4">
+      <SegmentTemplate timescale="1000" duration="4000" initialization="a/init.mp4" media="a/$Number$.m4s"/>
+      <Representation id="a128" bandwidth="128000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/manifest.mpd".into(),
+            ("application/dash+xml".into(), mpd.as_bytes().to_vec()),
+        );
+        routes.insert("/v/init.mp4".into(), ("video/mp4".into(), b"V0|".to_vec()));
+        routes.insert("/v/1.m4s".into(), ("video/mp4".into(), b"V1|".to_vec()));
+        routes.insert("/v/2.m4s".into(), ("video/mp4".into(), b"V2".to_vec()));
+        routes.insert("/a/init.mp4".into(), ("audio/mp4".into(), b"A0|".to_vec()));
+        routes.insert("/a/1.m4s".into(), ("audio/mp4".into(), b"A1".to_vec()));
+
+        let (base_url, server_handle) = spawn_route_http_server(routes).await;
+        let engine = DownloadEngine::new(Arc::clone(&db));
+        let mut rx = engine.subscribe();
+
+        let mut req = NewDownloadRequest::new(format!("{base_url}/manifest.mpd"));
+        req.destination_dir = Some(dir.clone());
+        let task = engine.add_download(req).await.unwrap();
+        assert_eq!(task.protocol, Protocol::Dash);
+
+        match wait_for_terminal_event(&mut rx, task.id, 10).await {
+            DownloadEvent::TaskCompleted { output_path, .. } => {
+                assert_eq!(output_path, dir.join("manifest.mp4"));
+                assert_eq!(std::fs::read(&output_path).unwrap(), b"V0|V1|V2");
+            }
+            other => panic!("expected TaskCompleted for DASH, got {other:?}"),
+        }
+
+        engine.shutdown().await;
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 3. FTP end-to-end (including probe + download) through DownloadEngine
+    {
+        let dir = temp_test_dir("ftp_e2e");
+        let db = fast_retry_db(&dir);
+        let payload: Vec<u8> = (0..32_768).map(|i| (i % 251) as u8).collect();
+        let (addr, ftp_handle) = spawn_engine_mock_ftp_server(payload.clone()).await;
+        let url = format!("ftp://{addr}/pub/release.bin");
+
+        let engine = DownloadEngine::new(Arc::clone(&db));
+        let probe = engine.probe_url(&url).await.unwrap();
+        assert_eq!(probe.total_size, Some(payload.len() as u64));
+        assert!(probe.supports_range);
+
+        let mut rx = engine.subscribe();
+        let mut req = NewDownloadRequest::new(url);
+        req.destination_dir = Some(dir.clone());
+        let task = engine.add_download(req).await.unwrap();
+        assert_eq!(task.protocol, Protocol::Ftp);
+
+        match wait_for_terminal_event(&mut rx, task.id, 10).await {
+            DownloadEvent::TaskCompleted {
+                output_path,
+                total_bytes,
+                ..
+            } => {
+                assert_eq!(output_path, dir.join("release.bin"));
+                assert_eq!(total_bytes, payload.len() as u64);
+                assert_eq!(std::fs::read(&output_path).unwrap(), payload);
+            }
+            other => panic!("expected TaskCompleted for FTP, got {other:?}"),
+        }
+
+        engine.shutdown().await;
+        ftp_handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

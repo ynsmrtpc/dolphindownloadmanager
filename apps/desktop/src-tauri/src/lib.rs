@@ -34,15 +34,17 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                let minimize_to_tray = window
-                    .try_state::<AppState>()
-                    .and_then(|s| s.db.get_settings().ok())
-                    .map(|settings| settings.minimize_to_tray)
-                    .unwrap_or(false);
+                if window.label() == "main" {
+                    let minimize_to_tray = window
+                        .try_state::<AppState>()
+                        .and_then(|s| s.db.get_settings().ok())
+                        .map(|settings| settings.minimize_to_tray)
+                        .unwrap_or(false);
 
-                if minimize_to_tray {
-                    let _ = window.hide();
-                    api.prevent_close();
+                    if minimize_to_tray {
+                        let _ = window.hide();
+                        api.prevent_close();
+                    }
                 }
             }
         })
@@ -80,6 +82,8 @@ pub fn run() {
             commands::start_site_grab,
             commands::cancel_site_grab,
             commands::get_app_info,
+            commands::take_pending_browser_download,
+            commands::open_download_window,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -104,8 +108,8 @@ mod tests {
         add_batch_downloads_impl, cancel_download_impl, delete_category_impl, delete_queue_impl,
         export_url_list_impl, get_app_info_impl, get_download_impl, import_url_list_impl,
         list_downloads_impl, preview_batch_wildcard_impl, save_category_impl, save_queue_impl,
-        save_settings_impl, verify_download_checksum_impl, AppInfoDto, BatchPreviewDto,
-        GrabberDonePayload, GrabberItemPayload, ProbeInfoDto,
+        save_settings_impl, take_pending_browser_download_impl, verify_download_checksum_impl,
+        AppInfoDto, BatchPreviewDto, GrabberDonePayload, GrabberItemPayload, ProbeInfoDto,
     };
     use crate::state::{AppState, EngineQueueExecutor};
     use chrono::Utc;
@@ -351,5 +355,26 @@ mod tests {
             Some(temp_dir.clone())
         );
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn pending_browser_download_take_is_one_shot() {
+        let state = AppState::new_in_memory().unwrap();
+        let mut payload = ddm_ipc::BrowserDownloadPayload::new("https://cdn.example.com/video.mp4");
+        payload.filename = Some("sample-video.mp4".into());
+        payload.media_type = Some("mp4".into());
+        payload.quality = Some("1080p".into());
+
+        state
+            .pending_browser_downloads
+            .write()
+            .await
+            .insert("tok123".into(), payload.clone());
+
+        let first = take_pending_browser_download_impl(&state, "tok123").await;
+        assert_eq!(first, Some(payload));
+
+        let second = take_pending_browser_download_impl(&state, "tok123").await;
+        assert!(second.is_none());
     }
 }

@@ -1,9 +1,11 @@
 //! Tauri IPC commands bridging the React frontend to `ddm-core` and OS utilities.
 
 use crate::background::{
-    open_path, reveal_in_folder, EVENT_DDM_EVENT, EVENT_GRABBER_DONE, EVENT_GRABBER_ITEM,
+    open_path, open_progress_window, reveal_in_folder, EVENT_DDM_EVENT, EVENT_GRABBER_DONE,
+    EVENT_GRABBER_ITEM,
 };
 use crate::state::AppState;
+use ddm_ipc::BrowserDownloadPayload;
 use ddm_core::grabber::{GrabbedFile, GrabberConfig, SiteGrabber};
 use ddm_core::io::{verify_checksum, PositionalFileWriter};
 use ddm_core::protocols::detect_protocol;
@@ -128,26 +130,44 @@ pub async fn probe_url(
 
 #[tauri::command]
 pub async fn add_download(
+    app: AppHandle,
     state: State<'_, AppState>,
     mut request: NewDownloadRequest,
     start_immediately: bool,
 ) -> Result<DownloadTask, String> {
     request.start_immediately = start_immediately;
-    state
+    let task = state
         .engine
         .add_download(request)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if start_immediately {
+        open_progress_window(&app, &task.id.to_string(), &task.filename);
+    }
+    Ok(task)
 }
 
 #[tauri::command]
-pub async fn start_download(state: State<'_, AppState>, id: String) -> Result<(), String> {
+pub async fn start_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
     let uuid = parse_uuid(&id)?;
     state
         .engine
         .start_download(uuid)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let filename = state
+        .db
+        .get_download(uuid)
+        .ok()
+        .flatten()
+        .map(|t| t.filename)
+        .unwrap_or_else(|| "İndirme".to_string());
+    open_progress_window(&app, &uuid.to_string(), &filename);
+    Ok(())
 }
 
 #[tauri::command]
@@ -161,13 +181,26 @@ pub async fn pause_download(state: State<'_, AppState>, id: String) -> Result<()
 }
 
 #[tauri::command]
-pub async fn resume_download(state: State<'_, AppState>, id: String) -> Result<(), String> {
+pub async fn resume_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
     let uuid = parse_uuid(&id)?;
     state
         .engine
         .resume_download(uuid)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let filename = state
+        .db
+        .get_download(uuid)
+        .ok()
+        .flatten()
+        .map(|t| t.filename)
+        .unwrap_or_else(|| "İndirme".to_string());
+    open_progress_window(&app, &uuid.to_string(), &filename);
+    Ok(())
 }
 
 #[tauri::command]
@@ -448,9 +481,45 @@ pub async fn get_app_info(state: State<'_, AppState>) -> Result<AppInfoDto, Stri
     Ok(get_app_info_impl(&state))
 }
 
+#[tauri::command]
+pub async fn take_pending_browser_download(
+    state: State<'_, AppState>,
+    token: String,
+) -> Result<Option<BrowserDownloadPayload>, String> {
+    Ok(take_pending_browser_download_impl(&state, &token).await)
+}
+
+#[tauri::command]
+pub async fn open_download_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<(), String> {
+    let uuid = parse_uuid(&task_id)?;
+    let filename = state
+        .db
+        .get_download(uuid)
+        .map_err(|e| e.to_string())?
+        .map(|t| t.filename)
+        .unwrap_or_else(|| "İndirme".to_string());
+    open_progress_window(&app, &uuid.to_string(), &filename);
+    Ok(())
+}
+
 // =============================================================================
 // Testable implementation helpers
 // =============================================================================
+
+pub(crate) async fn take_pending_browser_download_impl(
+    state: &AppState,
+    token: &str,
+) -> Option<BrowserDownloadPayload> {
+    state
+        .pending_browser_downloads
+        .write()
+        .await
+        .remove(token.trim())
+}
 
 pub(crate) fn list_downloads_impl(state: &AppState) -> Result<Vec<DownloadTask>, String> {
     state

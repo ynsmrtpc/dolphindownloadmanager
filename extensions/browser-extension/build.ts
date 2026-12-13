@@ -198,6 +198,10 @@ async function main(): Promise<void> {
       join(bgDir, 'service_worker.js')
     );
     await bundleEntry(
+      join(ROOT, 'src/content/page_hook.ts'),
+      join(contentDir, 'page_hook.js')
+    );
+    await bundleEntry(
       join(ROOT, 'src/content/video_panel.ts'),
       join(contentDir, 'video_panel.js')
     );

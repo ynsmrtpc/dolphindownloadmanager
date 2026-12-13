@@ -1,7 +1,14 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for the main Dolphin Download Manager window",
-  "windows": ["main"],
-  "permissions": ["core:default"]
+  "description": "Default capability for Dolphin Download Manager main and popup windows",
+  "windows": ["main", "ddm-file-info-*", "ddm-progress-*"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-close",
+    "core:window:allow-set-title",
+    "core:window:allow-set-focus",
+    "core:window:allow-show",
+    "core:window:allow-unminimize"
+  ]
 }

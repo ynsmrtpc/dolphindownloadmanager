@@ -8,9 +8,18 @@ use crate::io::{
     resolve_destination_path, verify_checksum, FinalizeOutcome, PositionalFileWriter,
     ResolvedDestination,
 };
+use crate::media::{concat_hls_fmp4, concat_hls_segments, detect_ffmpeg, mux_video_audio};
 use crate::models::{
     AppSettings, AuthConfig, DownloadEvent, DownloadStatus, DownloadTask, DuplicatePolicy,
     NewDownloadRequest, Protocol, ProxyConfig, TaskProgressSnapshot,
+};
+use crate::protocols::dash::{
+    download_dash_tracks, fetch_mpd, DashDownloadConfig, DashProgress,
+};
+use crate::protocols::detect_protocol;
+use crate::protocols::ftp::{download_ftp, probe_ftp, FtpOptions, FtpProgress};
+use crate::protocols::hls::{
+    download_hls_url, HlsDownloadConfig, HlsProgress, HlsRequestConfig,
 };
 use crate::storage::Database;
 use crate::throttle::{calculate_eta, RateLimiter, SpeedTracker};
@@ -18,10 +27,11 @@ use chrono::Utc;
 use http_client::{build_http_client, filename_from_url, probe_url as http_probe_url, ProbeResult};
 use segmenter::{run_segment_worker, SegmentTable, WorkerContext, MAX_CONNECTIONS, MIN_SPLIT_SIZE};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -138,6 +148,27 @@ impl DownloadEngine {
         proxy: Option<&ProxyConfig>,
     ) -> DdmResult<ProbeResult> {
         let settings = self.db.get_settings()?;
+        if detect_protocol(url, None) == Protocol::Ftp {
+            let timeout = Duration::from_secs(settings.connect_timeout_secs.max(1));
+            let ftp_opts = FtpOptions {
+                auth: auth.cloned(),
+                connect_timeout: timeout,
+                io_timeout: timeout,
+                offset: 0,
+                progress_callback: None,
+            };
+            let info = probe_ftp(url, &ftp_opts).await?;
+            return Ok(ProbeResult {
+                url: url.to_string(),
+                final_url: url.to_string(),
+                total_size: info.size,
+                supports_range: info.resumable,
+                etag: None,
+                last_modified: info.last_modified.map(|dt| dt.to_rfc2822()),
+                mime_type: None,
+                filename: filename_from_url(url),
+            });
+        }
         let client = build_http_client(
             proxy.or(Some(&settings.proxy)),
             user_agent.or(Some(&settings.user_agent)),
@@ -161,8 +192,10 @@ impl DownloadEngine {
         mirrors: Vec<String>,
     ) -> DdmResult<DownloadTask> {
         let parsed = Url::parse(&req.url)?;
-        let protocol = Protocol::from_str_name(parsed.scheme())
-            .ok_or_else(|| DdmError::ProtocolUnsupported(parsed.scheme().to_string()))?;
+        if Protocol::from_str_name(parsed.scheme()).is_none() {
+            return Err(DdmError::ProtocolUnsupported(parsed.scheme().to_string()));
+        }
+        let protocol = detect_protocol(&req.url, None);
 
         let settings = self.db.get_settings()?;
         let explicit_name = req
@@ -279,7 +312,7 @@ impl DownloadEngine {
             id: id.to_string(),
         })?;
 
-        if task.protocol != Protocol::Http && task.protocol != Protocol::Https {
+        if !is_supported_execution_protocol(task.protocol) {
             return Err(DdmError::ProtocolUnsupported(
                 task.protocol.as_str().to_string(),
             ));
@@ -402,6 +435,13 @@ impl DownloadEngine {
             if out_path.exists() {
                 let _ = tokio::fs::remove_file(&out_path).await;
             }
+            if let Ok(settings) = self.db.get_settings() {
+                if let Some(dir) = protocol_temp_dir(&settings, &task) {
+                    if dir.exists() {
+                        let _ = tokio::fs::remove_dir_all(&dir).await;
+                    }
+                }
+            }
         }
 
         if task.status != DownloadStatus::Cancelled {
@@ -421,8 +461,10 @@ impl DownloadEngine {
         headers: HashMap<String, String>,
     ) -> DdmResult<DownloadTask> {
         let parsed = Url::parse(&new_url)?;
-        let protocol = Protocol::from_str_name(parsed.scheme())
-            .ok_or_else(|| DdmError::ProtocolUnsupported(parsed.scheme().to_string()))?;
+        if Protocol::from_str_name(parsed.scheme()).is_none() {
+            return Err(DdmError::ProtocolUnsupported(parsed.scheme().to_string()));
+        }
+        let protocol = detect_protocol(&new_url, None);
 
         if self.is_task_active(id).await {
             self.pause_download(id).await?;
@@ -592,6 +634,52 @@ impl DownloadEngine {
             .copied()
             .unwrap_or(settings.duplicate_policy);
 
+        match task.protocol {
+            Protocol::Http | Protocol::Https => {
+                self.execute_http_task(
+                    task,
+                    settings,
+                    policy,
+                    cancel,
+                    stop_reason,
+                    task_limiter,
+                    runtime,
+                )
+                .await;
+            }
+            Protocol::Hls => {
+                self.execute_hls_task(task, settings, policy, cancel, stop_reason, runtime)
+                    .await;
+            }
+            Protocol::Dash => {
+                self.execute_dash_task(task, settings, policy, cancel, stop_reason, runtime)
+                    .await;
+            }
+            Protocol::Ftp => {
+                self.execute_ftp_task(task, settings, policy, cancel, stop_reason, runtime)
+                    .await;
+            }
+            other => {
+                self.fail_task(
+                    &mut task,
+                    DdmError::ProtocolUnsupported(other.as_str().to_string()),
+                    false,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_http_task(
+        &self,
+        mut task: DownloadTask,
+        settings: AppSettings,
+        policy: DuplicatePolicy,
+        cancel: CancellationToken,
+        stop_reason: Arc<StdMutex<Option<StopReason>>>,
+        task_limiter: Arc<RateLimiter>,
+        runtime: Arc<StdMutex<TaskRuntimeState>>,
+    ) {
         let mirrors = self
             .task_mirrors
             .lock()
@@ -661,6 +749,31 @@ impl DownloadEngine {
             url_pool.rotate_left(preferred_url_idx);
         }
 
+        // Upgrade HTTP/HTTPS URLs whose Content-Type or final URL indicates HLS or DASH.
+        let detected = detect_protocol(&probe.final_url, probe.mime_type.as_deref());
+        if matches!(detected, Protocol::Hls | Protocol::Dash) {
+            task.protocol = detected;
+            task.final_url = Some(probe.final_url.clone());
+            task.mime_type = probe.mime_type.clone();
+            if !explicit_filename && !probe.filename.is_empty() {
+                task.filename = probe.filename.clone();
+            }
+            task.updated_at = Utc::now();
+            let _ = self.db.update_download(&task);
+            match detected {
+                Protocol::Hls => {
+                    self.execute_hls_task(task, settings, policy, cancel, stop_reason, runtime)
+                        .await;
+                }
+                Protocol::Dash => {
+                    self.execute_dash_task(task, settings, policy, cancel, stop_reason, runtime)
+                        .await;
+                }
+                _ => unreachable!(),
+            }
+            return;
+        }
+
         let saved_segments = self.db.get_segments_for_task(task.id).unwrap_or_default();
 
         // Update filename from probe only on initial discovery (never rename mid-resume).
@@ -679,20 +792,7 @@ impl DownloadEngine {
         }
         match resolve_destination_path(&task.destination_dir, &task.filename, policy) {
             Ok(ResolvedDestination::Skip(existing)) => {
-                let existing_size = std::fs::metadata(&existing).map(|m| m.len()).unwrap_or(0);
-                let old = task.status;
-                task.status = DownloadStatus::Completed;
-                task.downloaded_bytes = existing_size;
-                task.total_bytes = Some(existing_size);
-                task.completed_at = Some(Utc::now());
-                task.updated_at = Utc::now();
-                let _ = self.db.update_download(&task);
-                self.emit_status_change(task.id, old, DownloadStatus::Completed);
-                let _ = self.event_tx.send(DownloadEvent::TaskCompleted {
-                    task_id: task.id,
-                    output_path: existing,
-                    total_bytes: existing_size,
-                });
+                self.complete_skipped_task(&mut task, &runtime, existing, None);
                 return;
             }
             Ok(ResolvedDestination::Write(_)) => {}
@@ -865,52 +965,714 @@ impl DownloadEngine {
             .await
         {
             Ok(FinalizeOutcome::Finalized(output_path)) => {
-                let final_name = output_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| task.filename.clone());
-                let old_status = task.status;
-                task.filename = final_name;
-                task.status = DownloadStatus::Completed;
-                task.downloaded_bytes = final_size;
-                task.total_bytes = Some(final_size);
-                task.completed_at = Some(Utc::now());
-                task.updated_at = Utc::now();
-                let _ = self.db.update_download(&task);
-                {
-                    let mut rt = runtime.lock().expect("runtime mutex poisoned");
-                    rt.status = DownloadStatus::Completed;
-                }
-                self.emit_status_change(task.id, old_status, DownloadStatus::Completed);
-                let _ = self.event_tx.send(DownloadEvent::TaskCompleted {
-                    task_id: task.id,
-                    output_path,
-                    total_bytes: final_size,
-                });
+                self.complete_task_with_output(&mut task, &runtime, output_path, final_size);
             }
             Ok(FinalizeOutcome::Skipped(existing_path)) => {
-                let existing_size = std::fs::metadata(&existing_path)
-                    .map(|m| m.len())
-                    .unwrap_or(final_size);
-                let old_status = task.status;
-                task.status = DownloadStatus::Completed;
-                task.downloaded_bytes = existing_size;
-                task.total_bytes = Some(existing_size);
-                task.completed_at = Some(Utc::now());
-                task.updated_at = Utc::now();
-                let _ = self.db.update_download(&task);
-                self.emit_status_change(task.id, old_status, DownloadStatus::Completed);
-                let _ = self.event_tx.send(DownloadEvent::TaskCompleted {
-                    task_id: task.id,
-                    output_path: existing_path,
-                    total_bytes: existing_size,
-                });
+                self.complete_skipped_task(&mut task, &runtime, existing_path, Some(final_size));
             }
             Err(e) => {
                 self.fail_task(&mut task, e, false);
             }
         }
+    }
+
+    async fn execute_hls_task(
+        &self,
+        mut task: DownloadTask,
+        settings: AppSettings,
+        policy: DuplicatePolicy,
+        cancel: CancellationToken,
+        stop_reason: Arc<StdMutex<Option<StopReason>>>,
+        runtime: Arc<StdMutex<TaskRuntimeState>>,
+    ) {
+        if task.status != DownloadStatus::Connecting {
+            self.transition_status(&mut task, &runtime, DownloadStatus::Connecting);
+        }
+
+        if let Err(err) = tokio::fs::create_dir_all(&task.destination_dir).await {
+            self.fail_task(&mut task, DdmError::Io(err), false);
+            return;
+        }
+
+        let output_filename = ensure_mp4_filename(&task.filename, &[".m3u8", ".m3u"]);
+        match resolve_destination_path(&task.destination_dir, &output_filename, policy) {
+            Ok(ResolvedDestination::Skip(existing)) => {
+                self.complete_skipped_task(&mut task, &runtime, existing, None);
+                return;
+            }
+            Ok(ResolvedDestination::Write(_)) => {}
+            Err(err) => {
+                self.fail_task(&mut task, err, false);
+                return;
+            }
+        }
+
+        let temp_dir = hls_temp_dir(&settings, task.id);
+        let req_cfg = build_hls_request_config(&task, &settings);
+        let mut hls_cfg = HlsDownloadConfig::new(&temp_dir);
+        hls_cfg.concurrency = (task.max_segments as usize).clamp(1, MAX_CONNECTIONS as usize);
+        hls_cfg.max_retries = settings.max_retries;
+        hls_cfg.retry_base_delay = retry_base_delay(&settings);
+        hls_cfg.request = req_cfg;
+
+        let runtime_cb = Arc::clone(&runtime);
+        let db_cb = Arc::clone(&self.db);
+        let tx_cb = self.event_tx.clone();
+        let task_id = task.id;
+        hls_cfg.progress_callback = Some(Arc::new(move |prog: HlsProgress| {
+            let estimated_total = estimate_total_from_segments(
+                prog.downloaded_bytes,
+                prog.completed_segments,
+                prog.total_segments,
+            );
+            emit_direct_progress(
+                &runtime_cb,
+                &db_cb,
+                &tx_cb,
+                task_id,
+                prog.downloaded_bytes,
+                estimated_total,
+                prog.speed_bps,
+            );
+        }));
+
+        {
+            let mut rt = runtime.lock().expect("runtime mutex poisoned");
+            rt.downloaded_counter.store(0, Ordering::Relaxed);
+            rt.last_sampled_bytes = 0;
+            rt.speed_tracker.reset();
+        }
+        self.transition_status(&mut task, &runtime, DownloadStatus::Downloading);
+
+        let target_url = task.final_url.as_deref().unwrap_or(&task.url).to_string();
+        let hls_res = match download_hls_url(&target_url, None, &hls_cfg, cancel.clone()).await {
+            Ok(res) => res,
+            Err(DdmError::Cancelled) => {
+                self.handle_media_cancellation(&mut task, &stop_reason, &runtime, &temp_dir)
+                    .await;
+                return;
+            }
+            Err(err) => {
+                if cancel.is_cancelled() {
+                    self.handle_media_cancellation(&mut task, &stop_reason, &runtime, &temp_dir)
+                        .await;
+                    return;
+                }
+                let retryable = is_error_retryable(&err);
+                self.fail_task(&mut task, err, retryable);
+                return;
+            }
+        };
+
+        if cancel.is_cancelled() {
+            self.handle_media_cancellation(&mut task, &stop_reason, &runtime, &temp_dir)
+                .await;
+            return;
+        }
+
+        task.downloaded_bytes = hls_res.total_bytes;
+        let _ = self
+            .db
+            .update_download_progress(task.id, hls_res.total_bytes, Some(hls_res.total_bytes));
+        self.transition_status(&mut task, &runtime, DownloadStatus::Merging);
+
+        let target_path =
+            match resolve_destination_path(&task.destination_dir, &output_filename, policy) {
+                Ok(ResolvedDestination::Skip(existing)) => {
+                    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+                    self.complete_skipped_task(&mut task, &runtime, existing, None);
+                    return;
+                }
+                Ok(ResolvedDestination::Write(p)) => p,
+                Err(err) => {
+                    self.fail_task(&mut task, err, false);
+                    return;
+                }
+            };
+
+        let temp_merged = temp_dir.join("merged.mp4");
+        let remux_res = if detect_ffmpeg(settings.ffmpeg_path.as_deref()).is_ok() {
+            let ffmpeg_res = if let Some(init_path) = hls_res.init_segment_paths.first() {
+                concat_hls_fmp4(
+                    settings.ffmpeg_path.as_deref(),
+                    init_path,
+                    &hls_res.segment_paths,
+                    &temp_merged,
+                )
+                .await
+            } else {
+                concat_hls_segments(
+                    settings.ffmpeg_path.as_deref(),
+                    &hls_res.segment_paths,
+                    &temp_merged,
+                )
+                .await
+            };
+
+            match ffmpeg_res {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    tracing::warn!(
+                        task_id = %task.id,
+                        "ffmpeg HLS remux failed ({err}); falling back to raw concatenation"
+                    );
+                    raw_concat_files(
+                        &hls_res.init_segment_paths,
+                        &hls_res.segment_paths,
+                        &temp_merged,
+                    )
+                    .await
+                }
+            }
+        } else {
+            raw_concat_files(
+                &hls_res.init_segment_paths,
+                &hls_res.segment_paths,
+                &temp_merged,
+            )
+            .await
+        };
+
+        if let Err(err) = remux_res {
+            self.fail_task(&mut task, err, false);
+            return;
+        }
+
+        if let Err(err) = self
+            .verify_optional_checksum(&mut task, &runtime, &settings, &temp_merged)
+            .await
+        {
+            self.fail_task(&mut task, err, false);
+            return;
+        }
+
+        if let Err(err) = move_or_copy_file(&temp_merged, &target_path).await {
+            self.fail_task(&mut task, err, false);
+            return;
+        }
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+
+        let final_size = tokio::fs::metadata(&target_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(hls_res.total_bytes);
+        self.complete_task_with_output(&mut task, &runtime, target_path, final_size);
+    }
+
+    async fn execute_dash_task(
+        &self,
+        mut task: DownloadTask,
+        settings: AppSettings,
+        policy: DuplicatePolicy,
+        cancel: CancellationToken,
+        stop_reason: Arc<StdMutex<Option<StopReason>>>,
+        runtime: Arc<StdMutex<TaskRuntimeState>>,
+    ) {
+        if task.status != DownloadStatus::Connecting {
+            self.transition_status(&mut task, &runtime, DownloadStatus::Connecting);
+        }
+
+        if let Err(err) = tokio::fs::create_dir_all(&task.destination_dir).await {
+            self.fail_task(&mut task, DdmError::Io(err), false);
+            return;
+        }
+
+        let output_filename = ensure_mp4_filename(&task.filename, &[".mpd"]);
+        match resolve_destination_path(&task.destination_dir, &output_filename, policy) {
+            Ok(ResolvedDestination::Skip(existing)) => {
+                self.complete_skipped_task(&mut task, &runtime, existing, None);
+                return;
+            }
+            Ok(ResolvedDestination::Write(_)) => {}
+            Err(err) => {
+                self.fail_task(&mut task, err, false);
+                return;
+            }
+        }
+
+        let req_cfg = build_hls_request_config(&task, &settings);
+        let manifest_url = task.final_url.as_deref().unwrap_or(&task.url).to_string();
+        let manifest_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(DdmError::Cancelled),
+            res = fetch_mpd(&manifest_url, &req_cfg) => res,
+        };
+        let manifest = match manifest_res {
+            Ok(m) => m,
+            Err(DdmError::Cancelled) => {
+                self.handle_cancellation(&mut task, &stop_reason, None, None)
+                    .await;
+                return;
+            }
+            Err(err) => {
+                let retryable = is_error_retryable(&err);
+                self.fail_task(&mut task, err, retryable);
+                return;
+            }
+        };
+
+        let best_video = manifest.best_video_representation();
+        let best_audio = manifest.best_audio_representation();
+        let (primary_rep, secondary_rep) = match (best_video, best_audio) {
+            (Some(v), a) => (v, a),
+            (None, Some(a)) => (a, None),
+            (None, None) => {
+                self.fail_task(
+                    &mut task,
+                    DdmError::MediaError("DASH manifest contains no downloadable representations".into()),
+                    false,
+                );
+                return;
+            }
+        };
+
+        let temp_dir = dash_temp_dir(&settings, task.id);
+        let mut dash_cfg = DashDownloadConfig::new(&temp_dir);
+        dash_cfg.concurrency = (task.max_segments as usize).clamp(1, MAX_CONNECTIONS as usize);
+        dash_cfg.max_retries = settings.max_retries;
+        dash_cfg.retry_base_delay = retry_base_delay(&settings);
+        dash_cfg.request = req_cfg;
+        dash_cfg.assemble_track = true;
+
+        let runtime_cb = Arc::clone(&runtime);
+        let db_cb = Arc::clone(&self.db);
+        let tx_cb = self.event_tx.clone();
+        let task_id = task.id;
+        dash_cfg.progress_callback = Some(Arc::new(move |prog: DashProgress| {
+            let estimated_total = estimate_total_from_segments(
+                prog.downloaded_bytes,
+                prog.completed_segments,
+                prog.total_segments,
+            );
+            emit_direct_progress(
+                &runtime_cb,
+                &db_cb,
+                &tx_cb,
+                task_id,
+                prog.downloaded_bytes,
+                estimated_total,
+                prog.speed_bps,
+            );
+        }));
+
+        {
+            let mut rt = runtime.lock().expect("runtime mutex poisoned");
+            rt.downloaded_counter.store(0, Ordering::Relaxed);
+            rt.last_sampled_bytes = 0;
+            rt.speed_tracker.reset();
+        }
+        self.transition_status(&mut task, &runtime, DownloadStatus::Downloading);
+
+        let dual_res = match download_dash_tracks(primary_rep, secondary_rep, &dash_cfg, cancel.clone()).await {
+            Ok(res) => res,
+            Err(DdmError::Cancelled) => {
+                self.handle_media_cancellation(&mut task, &stop_reason, &runtime, &temp_dir)
+                    .await;
+                return;
+            }
+            Err(err) => {
+                if cancel.is_cancelled() {
+                    self.handle_media_cancellation(&mut task, &stop_reason, &runtime, &temp_dir)
+                        .await;
+                    return;
+                }
+                let retryable = is_error_retryable(&err);
+                self.fail_task(&mut task, err, retryable);
+                return;
+            }
+        };
+
+        if cancel.is_cancelled() {
+            self.handle_media_cancellation(&mut task, &stop_reason, &runtime, &temp_dir)
+                .await;
+            return;
+        }
+
+        let total_dl = dual_res.video.total_bytes
+            + dual_res.audio.as_ref().map_or(0, |a| a.total_bytes);
+        task.downloaded_bytes = total_dl;
+        let _ = self
+            .db
+            .update_download_progress(task.id, total_dl, Some(total_dl));
+        self.transition_status(&mut task, &runtime, DownloadStatus::Merging);
+
+        let target_path =
+            match resolve_destination_path(&task.destination_dir, &output_filename, policy) {
+                Ok(ResolvedDestination::Skip(existing)) => {
+                    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+                    self.complete_skipped_task(&mut task, &runtime, existing, None);
+                    return;
+                }
+                Ok(ResolvedDestination::Write(p)) => p,
+                Err(err) => {
+                    self.fail_task(&mut task, err, false);
+                    return;
+                }
+            };
+
+        let Some(video_track_path) = dual_res.video.assembled_track_path else {
+            self.fail_task(
+                &mut task,
+                DdmError::MediaError("DASH primary track assembly missing".into()),
+                false,
+            );
+            return;
+        };
+
+        let temp_muxed = temp_dir.join("muxed.mp4");
+        let mux_res = if let Some(audio_track_path) = dual_res
+            .audio
+            .as_ref()
+            .and_then(|a| a.assembled_track_path.as_ref())
+        {
+            if detect_ffmpeg(settings.ffmpeg_path.as_deref()).is_ok() {
+                match mux_video_audio(
+                    settings.ffmpeg_path.as_deref(),
+                    &video_track_path,
+                    audio_track_path,
+                    &temp_muxed,
+                )
+                .await
+                {
+                    Ok(_) => Ok(()),
+                    Err(err) => {
+                        tracing::warn!(
+                            task_id = %task.id,
+                            "ffmpeg DASH mux failed ({err}); falling back to primary track copy"
+                        );
+                        tokio::fs::copy(&video_track_path, &temp_muxed)
+                            .await
+                            .map(|_| ())
+                            .map_err(DdmError::Io)
+                    }
+                }
+            } else {
+                tokio::fs::copy(&video_track_path, &temp_muxed)
+                    .await
+                    .map(|_| ())
+                    .map_err(DdmError::Io)
+            }
+        } else {
+            move_or_copy_file(&video_track_path, &temp_muxed).await
+        };
+
+        if let Err(err) = mux_res {
+            self.fail_task(&mut task, err, false);
+            return;
+        }
+
+        if let Err(err) = self
+            .verify_optional_checksum(&mut task, &runtime, &settings, &temp_muxed)
+            .await
+        {
+            self.fail_task(&mut task, err, false);
+            return;
+        }
+
+        if let Err(err) = move_or_copy_file(&temp_muxed, &target_path).await {
+            self.fail_task(&mut task, err, false);
+            return;
+        }
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+
+        let final_size = tokio::fs::metadata(&target_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(total_dl);
+        self.complete_task_with_output(&mut task, &runtime, target_path, final_size);
+    }
+
+    async fn execute_ftp_task(
+        &self,
+        mut task: DownloadTask,
+        settings: AppSettings,
+        policy: DuplicatePolicy,
+        cancel: CancellationToken,
+        stop_reason: Arc<StdMutex<Option<StopReason>>>,
+        runtime: Arc<StdMutex<TaskRuntimeState>>,
+    ) {
+        self.transition_status(&mut task, &runtime, DownloadStatus::Connecting);
+
+        if let Err(err) = tokio::fs::create_dir_all(&task.destination_dir).await {
+            self.fail_task(&mut task, DdmError::Io(err), false);
+            return;
+        }
+
+        let connect_timeout = Duration::from_secs(settings.connect_timeout_secs.max(1));
+        let io_timeout = connect_timeout.max(Duration::from_secs(30));
+        let probe_opts = FtpOptions {
+            auth: task.auth.clone(),
+            connect_timeout,
+            io_timeout,
+            offset: 0,
+            progress_callback: None,
+        };
+
+        let probe_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(DdmError::Cancelled),
+            res = probe_ftp(&task.url, &probe_opts) => res,
+        };
+        let info = match probe_res {
+            Ok(info) => info,
+            Err(DdmError::Cancelled) => {
+                self.handle_cancellation(&mut task, &stop_reason, None, None)
+                    .await;
+                return;
+            }
+            Err(err) => {
+                let retryable = is_error_retryable(&err);
+                self.fail_task(&mut task, err, retryable);
+                return;
+            }
+        };
+
+        match resolve_destination_path(&task.destination_dir, &task.filename, policy) {
+            Ok(ResolvedDestination::Skip(existing)) => {
+                self.complete_skipped_task(&mut task, &runtime, existing, None);
+                return;
+            }
+            Ok(ResolvedDestination::Write(_)) => {}
+            Err(err) => {
+                self.fail_task(&mut task, err, false);
+                return;
+            }
+        }
+
+        let part_path = PositionalFileWriter::part_path_for(&task.destination_dir, &task.filename);
+        let offset = if info.resumable && part_path.exists() {
+            let existing_len = tokio::fs::metadata(&part_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if existing_len > 0 && info.size.is_none_or(|total| existing_len <= total) {
+                existing_len
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        task.total_bytes = info.size;
+        task.resumable = info.resumable;
+        task.downloaded_bytes = offset;
+        task.error_message = None;
+        task.updated_at = Utc::now();
+        if let Err(err) = self.db.update_download(&task) {
+            self.fail_task(&mut task, err, false);
+            return;
+        }
+
+        {
+            let mut rt = runtime.lock().expect("runtime mutex poisoned");
+            rt.total_bytes = info.size;
+            rt.downloaded_counter.store(offset, Ordering::Relaxed);
+            rt.last_sampled_bytes = offset;
+            rt.speed_tracker.reset();
+        }
+        self.transition_status(&mut task, &runtime, DownloadStatus::Downloading);
+
+        let runtime_cb = Arc::clone(&runtime);
+        let db_cb = Arc::clone(&self.db);
+        let tx_cb = self.event_tx.clone();
+        let task_id = task.id;
+        let ftp_opts = FtpOptions {
+            auth: task.auth.clone(),
+            connect_timeout,
+            io_timeout,
+            offset,
+            progress_callback: Some(Arc::new(move |prog: FtpProgress| {
+                emit_direct_progress(
+                    &runtime_cb,
+                    &db_cb,
+                    &tx_cb,
+                    task_id,
+                    prog.downloaded_bytes,
+                    prog.total_bytes,
+                    prog.speed_bps,
+                );
+            })),
+        };
+
+        let ftp_res = match download_ftp(&task.url, &part_path, &ftp_opts, cancel.clone()).await {
+            Ok(res) => res,
+            Err(DdmError::Cancelled) => {
+                self.persist_runtime_progress(&mut task, &runtime);
+                self.handle_cancellation(&mut task, &stop_reason, None, Some(part_path))
+                    .await;
+                return;
+            }
+            Err(err) => {
+                if cancel.is_cancelled() {
+                    self.persist_runtime_progress(&mut task, &runtime);
+                    self.handle_cancellation(&mut task, &stop_reason, None, Some(part_path))
+                        .await;
+                    return;
+                }
+                self.persist_runtime_progress(&mut task, &runtime);
+                let retryable = is_error_retryable(&err);
+                self.fail_task(&mut task, err, retryable);
+                return;
+            }
+        };
+
+        if cancel.is_cancelled() {
+            self.persist_runtime_progress(&mut task, &runtime);
+            self.handle_cancellation(&mut task, &stop_reason, None, Some(part_path))
+                .await;
+            return;
+        }
+
+        let final_size = ftp_res.bytes_written;
+        let _ = self
+            .db
+            .update_download_progress(task.id, final_size, Some(final_size));
+
+        if let Err(err) = self
+            .verify_optional_checksum(&mut task, &runtime, &settings, &part_path)
+            .await
+        {
+            self.fail_task(&mut task, err, false);
+            return;
+        }
+
+        let target_path =
+            match resolve_destination_path(&task.destination_dir, &task.filename, policy) {
+                Ok(ResolvedDestination::Skip(existing)) => {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    self.complete_skipped_task(&mut task, &runtime, existing, Some(final_size));
+                    return;
+                }
+                Ok(ResolvedDestination::Write(p)) => p,
+                Err(err) => {
+                    self.fail_task(&mut task, err, false);
+                    return;
+                }
+            };
+
+        if let Err(err) = move_or_copy_file(&part_path, &target_path).await {
+            self.fail_task(&mut task, err, false);
+            return;
+        }
+
+        self.complete_task_with_output(&mut task, &runtime, target_path, final_size);
+    }
+
+    async fn verify_optional_checksum(
+        &self,
+        task: &mut DownloadTask,
+        runtime: &Arc<StdMutex<TaskRuntimeState>>,
+        settings: &AppSettings,
+        file_path: &Path,
+    ) -> DdmResult<()> {
+        if settings.verify_checksums {
+            if let (Some(expected), Some(algo)) =
+                (task.expected_checksum.clone(), task.checksum_algo)
+            {
+                self.transition_status(task, runtime, DownloadStatus::Verifying);
+                verify_checksum(file_path, algo, &expected).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn persist_runtime_progress(
+        &self,
+        task: &mut DownloadTask,
+        runtime: &Arc<StdMutex<TaskRuntimeState>>,
+    ) {
+        let (downloaded, total) = {
+            let rt = runtime.lock().expect("runtime mutex poisoned");
+            (
+                rt.downloaded_counter.load(Ordering::Relaxed),
+                rt.total_bytes,
+            )
+        };
+        task.downloaded_bytes = downloaded;
+        let _ = self.db.update_download_progress(task.id, downloaded, total);
+    }
+
+    async fn handle_media_cancellation(
+        &self,
+        task: &mut DownloadTask,
+        stop_reason: &Arc<StdMutex<Option<StopReason>>>,
+        runtime: &Arc<StdMutex<TaskRuntimeState>>,
+        temp_dir: &Path,
+    ) {
+        self.persist_runtime_progress(task, runtime);
+        if matches!(
+            *stop_reason.lock().expect("stop_reason mutex poisoned"),
+            Some(StopReason::Cancel { delete_file: true })
+        ) {
+            let _ = tokio::fs::remove_dir_all(temp_dir).await;
+        }
+        self.handle_cancellation(task, stop_reason, None, None).await;
+    }
+
+    fn complete_task_with_output(
+        &self,
+        task: &mut DownloadTask,
+        runtime: &Arc<StdMutex<TaskRuntimeState>>,
+        output_path: PathBuf,
+        final_size: u64,
+    ) {
+        let final_name = output_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| task.filename.clone());
+        let old_status = task.status;
+        task.filename = final_name;
+        task.status = DownloadStatus::Completed;
+        task.downloaded_bytes = final_size;
+        task.total_bytes = Some(final_size);
+        task.completed_at = Some(Utc::now());
+        task.updated_at = Utc::now();
+        let _ = self.db.update_download(task);
+        {
+            let mut rt = runtime.lock().expect("runtime mutex poisoned");
+            rt.status = DownloadStatus::Completed;
+            rt.total_bytes = Some(final_size);
+            rt.downloaded_counter.store(final_size, Ordering::Relaxed);
+        }
+        self.emit_status_change(task.id, old_status, DownloadStatus::Completed);
+        let _ = self.event_tx.send(DownloadEvent::TaskCompleted {
+            task_id: task.id,
+            output_path,
+            total_bytes: final_size,
+        });
+    }
+
+    fn complete_skipped_task(
+        &self,
+        task: &mut DownloadTask,
+        runtime: &Arc<StdMutex<TaskRuntimeState>>,
+        existing_path: PathBuf,
+        fallback_size: Option<u64>,
+    ) {
+        let existing_size = std::fs::metadata(&existing_path)
+            .map(|m| m.len())
+            .unwrap_or_else(|_| fallback_size.unwrap_or(0));
+        let old_status = task.status;
+        task.status = DownloadStatus::Completed;
+        task.downloaded_bytes = existing_size;
+        task.total_bytes = Some(existing_size);
+        task.completed_at = Some(Utc::now());
+        task.updated_at = Utc::now();
+        let _ = self.db.update_download(task);
+        {
+            let mut rt = runtime.lock().expect("runtime mutex poisoned");
+            rt.status = DownloadStatus::Completed;
+            rt.total_bytes = Some(existing_size);
+            rt.downloaded_counter.store(existing_size, Ordering::Relaxed);
+        }
+        self.emit_status_change(task.id, old_status, DownloadStatus::Completed);
+        let _ = self.event_tx.send(DownloadEvent::TaskCompleted {
+            task_id: task.id,
+            output_path: existing_path,
+            total_bytes: existing_size,
+        });
     }
 
     async fn await_workers_with_checkpoint(
@@ -1210,6 +1972,155 @@ async fn progress_emitter_loop(
 
         for snapshot in snapshots {
             let _ = event_tx.send(DownloadEvent::Progress(snapshot));
+        }
+    }
+}
+
+fn is_supported_execution_protocol(protocol: Protocol) -> bool {
+    matches!(
+        protocol,
+        Protocol::Http | Protocol::Https | Protocol::Hls | Protocol::Dash | Protocol::Ftp
+    )
+}
+
+fn hls_temp_dir(settings: &AppSettings, task_id: Uuid) -> PathBuf {
+    settings.temp_dir.join(format!("hls_{task_id}"))
+}
+
+fn dash_temp_dir(settings: &AppSettings, task_id: Uuid) -> PathBuf {
+    settings.temp_dir.join(format!("dash_{task_id}"))
+}
+
+fn protocol_temp_dir(settings: &AppSettings, task: &DownloadTask) -> Option<PathBuf> {
+    match task.protocol {
+        Protocol::Hls => Some(hls_temp_dir(settings, task.id)),
+        Protocol::Dash => Some(dash_temp_dir(settings, task.id)),
+        _ => None,
+    }
+}
+
+fn ensure_mp4_filename(filename: &str, manifest_exts: &[&str]) -> String {
+    let lower = filename.to_ascii_lowercase();
+    for ext in manifest_exts {
+        if lower.ends_with(ext) {
+            let stem = &filename[..filename.len() - ext.len()];
+            if stem.is_empty() {
+                return "video.mp4".to_string();
+            }
+            return format!("{stem}.mp4");
+        }
+    }
+    if Path::new(filename).extension().is_none() {
+        return format!("{filename}.mp4");
+    }
+    filename.to_string()
+}
+
+fn build_hls_request_config(task: &DownloadTask, settings: &AppSettings) -> HlsRequestConfig {
+    HlsRequestConfig {
+        headers: task.headers.clone(),
+        user_agent: task
+            .user_agent
+            .clone()
+            .or_else(|| Some(settings.user_agent.clone())),
+        cookies: task.cookies.clone(),
+        referer: task.referer.clone(),
+        timeout: Duration::from_secs(settings.connect_timeout_secs.max(1)),
+    }
+}
+
+fn retry_base_delay(settings: &AppSettings) -> Duration {
+    if settings.retry_delay_secs == 0 {
+        Duration::from_millis(50)
+    } else {
+        Duration::from_millis(settings.retry_delay_secs.saturating_mul(250))
+    }
+}
+
+fn estimate_total_from_segments(
+    downloaded_bytes: u64,
+    completed_segments: usize,
+    total_segments: usize,
+) -> Option<u64> {
+    if completed_segments > 0 && total_segments > 0 {
+        Some(
+            downloaded_bytes.saturating_mul(total_segments as u64) / (completed_segments as u64),
+        )
+    } else {
+        None
+    }
+}
+
+fn emit_direct_progress(
+    runtime: &Arc<StdMutex<TaskRuntimeState>>,
+    db: &Arc<Database>,
+    event_tx: &broadcast::Sender<DownloadEvent>,
+    task_id: Uuid,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+    speed_bps: u64,
+) {
+    {
+        let mut rt = runtime.lock().expect("runtime mutex poisoned");
+        rt.downloaded_counter
+            .store(downloaded_bytes, Ordering::Relaxed);
+        if total_bytes.is_some() {
+            rt.total_bytes = total_bytes;
+        }
+    }
+    let _ = db.update_download_progress(task_id, downloaded_bytes, total_bytes);
+    let percent = total_bytes.map(|total| {
+        if total == 0 {
+            100.0
+        } else {
+            ((downloaded_bytes as f64 / total as f64) * 100.0).min(100.0)
+        }
+    });
+    let _ = event_tx.send(DownloadEvent::Progress(TaskProgressSnapshot {
+        task_id,
+        status: DownloadStatus::Downloading,
+        downloaded_bytes,
+        total_bytes,
+        speed_bps,
+        eta_seconds: calculate_eta(downloaded_bytes, total_bytes, speed_bps),
+        percent,
+        active_segments: 1,
+        segments: Vec::new(),
+        timestamp: Utc::now(),
+    }));
+}
+
+async fn raw_concat_files(
+    init_paths: &[PathBuf],
+    segment_paths: &[PathBuf],
+    output_path: &Path,
+) -> DdmResult<()> {
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+    }
+    let mut out = tokio::fs::File::create(output_path).await?;
+    for path in init_paths.iter().chain(segment_paths.iter()) {
+        let mut src = tokio::fs::File::open(path).await?;
+        tokio::io::copy(&mut src, &mut out).await?;
+    }
+    out.flush().await?;
+    Ok(())
+}
+
+async fn move_or_copy_file(src: &Path, dst: &Path) -> DdmResult<()> {
+    if let Some(parent) = dst.parent() {
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+    }
+    match tokio::fs::rename(src, dst).await {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            tokio::fs::copy(src, dst).await?;
+            let _ = tokio::fs::remove_file(src).await;
+            Ok(())
         }
     }
 }

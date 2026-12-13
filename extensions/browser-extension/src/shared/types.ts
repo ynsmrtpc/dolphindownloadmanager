@@ -75,6 +75,10 @@ export interface DetectedMedia {
   sizeBytes?: number;
   quality?: string;
   referer?: string;
+  requestHeaders?: Record<string, string>;
+  pageTitle?: string;
+  isSegment?: boolean;
+  frameId?: number;
   tabId: number;
   detectedAt: number;
 }
@@ -88,6 +92,8 @@ export interface DownloadPayload {
   headers?: Record<string, string>;
   media_type?: string;
   quality?: string;
+  show_dialog?: boolean;
+  page_title?: string;
 }
 
 export type NativeMessageRequest =
@@ -131,9 +137,19 @@ export interface PageLinkItem {
 export type ExtRuntimeMessage =
   | { type: 'bypass_state'; held: boolean }
   | { type: 'get_content_init' }
-  | { type: 'media_updated'; media: DetectedMedia[] }
+  | { type: 'media_updated'; media: DetectedMedia[]; hasSubframeVideo?: boolean }
   | { type: 'settings_updated'; settings: ExtensionSettings }
   | { type: 'download_media'; media: DetectedMedia }
+  | {
+      type: 'page_media_detected';
+      url: string;
+      contentType?: string;
+      contentLength?: number;
+      contentRange?: string;
+      source?: string;
+      pageTitle?: string;
+    }
+  | { type: 'frame_video_state'; hasVideo: boolean }
   | { type: 'collect_page_links' }
   | { type: 'get_tab_media'; tabId?: number }
   | { type: 'get_bridge_status' }

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  buildMediaFilename,
   classifyMediaRequest,
   deduplicateMediaList,
   extractExtension,
@@ -8,8 +9,12 @@ import {
   isDomainExcluded,
   matchesDomainPattern,
   normalizeUrlForDedup,
+  normalizeVideoPlaybackUrl,
   parseContentDispositionFilename,
+  parseContentRangeTotal,
+  sanitizeFilename,
   shouldInterceptDownload,
+  suppressSegmentNoise,
 } from './filters';
 import { DEFAULT_SETTINGS, DetectedMedia, ExtensionSettings } from './types';
 
@@ -257,5 +262,177 @@ describe('deduplication and formatting helpers', () => {
     expect(formatBytes(undefined)).toBe('Stream');
     expect(formatBytes(1024 * 1024 * 5)).toBe('5.0 MB');
     expect(formatSpeed(2 * 1024 * 1024)).toBe('2.0 MB/s');
+  });
+});
+
+describe('IDM-grade video sniffer upgrades', () => {
+  test('parseContentRangeTotal recovers true total size for 206 Partial Content chunks', () => {
+    expect(parseContentRangeTotal('bytes 0-1048575/52428800')).toBe(52_428_800);
+    expect(parseContentRangeTotal('bytes */10485760')).toBe(10_485_760);
+    expect(parseContentRangeTotal('bytes 0-1023/*')).toBeUndefined();
+    expect(parseContentRangeTotal(undefined)).toBeUndefined();
+
+    // Even when a single 206 slice has Content-Length = 16 KB (< 64 KB min), Content-Range total saves it
+    const partialMp4 = classifyMediaRequest(
+      'https://cdn.example.com/stream/movie.mp4',
+      'video/mp4',
+      16_384,
+      'bytes 0-16383/45000000'
+    );
+    expect(partialMp4).not.toBeNull();
+    expect(partialMp4?.format).toBe('MP4');
+    expect(partialMp4?.sizeBytes).toBe(45_000_000);
+  });
+
+  test('YouTube videoplayback strips transient range params, labels itag quality, and extracts clen', () => {
+    const rawUrl =
+      'https://rr3---sn-abc.googlevideo.com/videoplayback?expire=1700000000&itag=137&mime=video%2Fmp4&clen=84210000&range=0-65535&rn=4&rbuf=1200&ump=1&srfvp=1';
+    const clean = normalizeVideoPlaybackUrl(rawUrl);
+    expect(clean).not.toContain('range=');
+    expect(clean).not.toContain('rn=');
+    expect(clean).not.toContain('rbuf=');
+    expect(clean).not.toContain('ump=');
+    expect(clean).not.toContain('srfvp=');
+    expect(clean).toContain('itag=137');
+
+    const classified1080 = classifyMediaRequest(rawUrl, 'application/octet-stream', 32_768, {
+      pageTitle: 'Dolphin: Deep Dive? <2026>',
+    });
+    expect(classified1080).not.toBeNull();
+    expect(classified1080?.url).toBe(clean);
+    expect(classified1080?.format).toBe('MP4');
+    expect(classified1080?.mediaType).toBe('video');
+    expect(classified1080?.quality).toBe('1080p MP4');
+    expect(classified1080?.sizeBytes).toBe(84_210_000);
+    expect(classified1080?.filename).toBe('Dolphin Deep Dive 2026 [1080p].mp4');
+
+    const classified720 = classifyMediaRequest(
+      'https://rr1---sn-xyz.googlevideo.com/videoplayback?itag=22&mime=video%2Fmp4&range=0-1000'
+    );
+    expect(classified720?.quality).toBe('720p MP4');
+
+    const classifiedAudio = classifyMediaRequest(
+      'https://rr1---sn-xyz.googlevideo.com/videoplayback?itag=140&mime=audio%2Fmp4&clen=4500000&range=0-1024',
+      undefined,
+      1024,
+      { pageTitle: 'Podcast Episode #1' }
+    );
+    expect(classifiedAudio?.format).toBe('AUDIO');
+    expect(classifiedAudio?.mediaType).toBe('audio');
+    expect(classifiedAudio?.quality).toBe('Audio M4A');
+    expect(classifiedAudio?.filename).toBe('Podcast Episode #1 [Audio].m4a');
+
+    const classifiedWebm = classifyMediaRequest(
+      'https://rr1---sn-xyz.googlevideo.com/videoplayback?itag=248&mime=video%2Fwebm&range=0-5000'
+    );
+    expect(classifiedWebm?.format).toBe('WEBM');
+    expect(classifiedWebm?.quality).toBe('1080p WebM');
+  });
+
+  test('detects HLS/DASH path hints and application/octet-stream video streams safely', () => {
+    const azureHls = classifyMediaRequest(
+      'https://streaming.example.com/asset/Manifest(format=m3u8-aapl)'
+    );
+    expect(azureHls?.format).toBe('HLS');
+    expect(azureHls?.mediaType).toBe('hls');
+
+    const hlsFolder = classifyMediaRequest('https://cdn.example.com/hls/live/playlist');
+    expect(hlsFolder?.format).toBe('HLS');
+
+    const azureDash = classifyMediaRequest(
+      'https://streaming.example.com/asset/Manifest(format=mpd-time-csf)'
+    );
+    expect(azureDash?.format).toBe('DASH');
+
+    // application/octet-stream with query hint
+    const octetQuery = classifyMediaRequest(
+      'https://cdn.example.com/dl?id=99&mime=video%2Fmp4',
+      'application/octet-stream',
+      15_000_000
+    );
+    expect(octetQuery?.format).toBe('MP4');
+    expect(octetQuery?.mediaType).toBe('video');
+
+    // application/octet-stream with >= 1 MB Content-Range on media path
+    const octetRange = classifyMediaRequest(
+      'https://cdn.example.com/video/play/88412',
+      'application/octet-stream',
+      262_144,
+      'bytes 0-262143/25000000'
+    );
+    expect(octetRange).not.toBeNull();
+    expect(octetRange?.mediaType).toBe('video');
+    expect(octetRange?.sizeBytes).toBe(25_000_000);
+
+    // Must NOT misclassify non-media archives served as application/octet-stream
+    expect(
+      classifyMediaRequest(
+        'https://cdn.example.com/video/archive.zip',
+        'application/octet-stream',
+        500_000,
+        'bytes 0-499999/25000000'
+      )
+    ).toBeNull();
+  });
+
+  test('suppresses .ts / .m4s segment noise when a parent HLS/DASH manifest exists', () => {
+    // Standalone large .ts without segment naming is allowed when no manifest exists
+    const standaloneTs = classifyMediaRequest(
+      'https://iptv.example.com/channels/news.ts',
+      'video/mp2t',
+      12_000_000
+    );
+    expect(standaloneTs).not.toBeNull();
+    expect(standaloneTs?.isSegment).toBe(true);
+
+    const tsMedia: DetectedMedia = {
+      id: '1:ts',
+      url: 'https://iptv.example.com/channels/news.ts',
+      canonicalUrl: 'https://iptv.example.com/channels/news.ts',
+      filename: 'news.ts',
+      format: 'OTHER',
+      mediaType: 'video',
+      isSegment: true,
+      tabId: 1,
+      detectedAt: 1000,
+    };
+    const hlsMedia: DetectedMedia = {
+      id: '1:hls',
+      url: 'https://iptv.example.com/channels/master.m3u8',
+      canonicalUrl: 'https://iptv.example.com/channels/master.m3u8',
+      filename: 'master.m3u8',
+      format: 'HLS',
+      mediaType: 'hls',
+      tabId: 1,
+      detectedAt: 2000,
+    };
+
+    expect(suppressSegmentNoise([tsMedia])).toHaveLength(1);
+    const merged = deduplicateMediaList([tsMedia], hlsMedia);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.format).toBe('HLS');
+  });
+
+  test('sanitizes pageTitle for clean media filenames', () => {
+    expect(sanitizeFilename('  My: Awesome / Video? *Part 1*  ')).toBe('My Awesome Video Part 1');
+    expect(
+      buildMediaFilename({
+        pageTitle: 'My: Video Title?',
+        url: 'https://cdn.example.com/master.m3u8',
+        fallbackExt: 'm3u8',
+        quality: '1080p',
+      })
+    ).toBe('My Video Title [1080p].m3u8');
+
+    // Non-generic Content-Disposition filename is preserved over pageTitle
+    expect(
+      buildMediaFilename({
+        pageTitle: 'Watch Online',
+        filenameHint: 'Documentary_2026_1080p.mp4',
+        url: 'https://cdn.example.com/videoplayback',
+        fallbackExt: 'mp4',
+        quality: '1080p MP4',
+      })
+    ).toBe('Documentary_2026_1080p.mp4');
   });
 });

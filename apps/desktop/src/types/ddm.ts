@@ -277,6 +277,19 @@ export interface ClipboardUrlPayload {
   url: string;
 }
 
+export interface BrowserDownloadPayload {
+  url: string;
+  filename: string | null;
+  referer: string | null;
+  user_agent: string | null;
+  cookies: string | null;
+  headers: Record<string, string>;
+  media_type: string | null;
+  quality: string | null;
+  show_dialog: boolean | null;
+  page_title: string | null;
+}
+
 export interface AppInfoDto {
   version: string;
   ipc_socket_path: string;

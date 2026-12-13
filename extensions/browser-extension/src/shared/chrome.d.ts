@@ -14,6 +14,7 @@ declare namespace chrome {
     }
     const id: string;
     const lastError: LastError | undefined;
+    function getURL(path: string): string;
     function sendNativeMessage(
       application: string,
       message: unknown,
@@ -131,6 +132,9 @@ declare namespace chrome {
       initiator?: string;
       documentUrl?: string;
     }
+    interface WebRequestHeadersDetails extends WebRequestDetails {
+      requestHeaders?: HttpHeader[];
+    }
     interface WebResponseHeadersDetails extends WebRequestDetails {
       statusCode: number;
       responseHeaders?: HttpHeader[];
@@ -144,6 +148,13 @@ declare namespace chrome {
       addListener(
         callback: (details: WebRequestDetails) => void,
         filter: RequestFilter
+      ): void;
+    };
+    const onSendHeaders: {
+      addListener(
+        callback: (details: WebRequestHeadersDetails) => void,
+        filter: RequestFilter,
+        extraInfoSpec?: string[]
       ): void;
     };
     const onHeadersReceived: {
@@ -160,6 +171,18 @@ declare namespace chrome {
         extraInfoSpec?: string[]
       ): void;
     };
+    const onCompleted: {
+      addListener(
+        callback: (details: WebRequestDetails) => void,
+        filter: RequestFilter
+      ): void;
+    };
+    const onErrorOccurred: {
+      addListener(
+        callback: (details: WebRequestDetails) => void,
+        filter: RequestFilter
+      ): void;
+    };
   }
 
   namespace tabs {
@@ -173,10 +196,11 @@ declare namespace chrome {
     interface ChangeInfo {
       status?: string;
       url?: string;
+      title?: string;
     }
     function query(queryInfo: { active?: boolean; currentWindow?: boolean }): Promise<Tab[]>;
     function get(tabId: number): Promise<Tab>;
-    function sendMessage(tabId: number, message: unknown): Promise<unknown>;
+    function sendMessage(tabId: number, message: unknown, options?: { frameId?: number }): Promise<unknown>;
     const onRemoved: {
       addListener(callback: (tabId: number) => void): void;
     };

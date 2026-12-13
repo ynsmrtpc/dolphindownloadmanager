@@ -20,6 +20,17 @@ const SETTINGS_STORAGE_KEY = 'ddm_settings';
 const MENU_DOWNLOAD_ITEM = 'ddm-download-item';
 const MENU_DOWNLOAD_ALL = 'ddm-download-all';
 const BYPASS_TTL_MS = 15_000;
+const REQUEST_HEADER_TTL_MS = 120_000;
+const MAX_REQUEST_HEADER_CACHE = 1200;
+
+interface CachedRequestHeaders {
+  referer?: string;
+  origin?: string;
+  userAgent?: string;
+  authorization?: string;
+  headers: Record<string, string>;
+  timestamp: number;
+}
 
 const bridge = new DolphinBridge(DEFAULT_SETTINGS.httpBridgePort);
 
@@ -31,6 +42,9 @@ let bypassHeldAt = 0;
 
 const tabMediaMap = new Map<number, DetectedMedia[]>();
 const tabUrlMap = new Map<number, string>();
+const tabTitleMap = new Map<number, string>();
+const tabSubframeVideoMap = new Map<number, Set<number>>();
+const requestHeadersCache = new Map<string, CachedRequestHeaders>();
 const fallbackBypassUrls = new Set<string>();
 
 function isBypassActive(): boolean {
@@ -130,6 +144,29 @@ function extractBaseFilename(filePath?: string): string | undefined {
   return base || undefined;
 }
 
+function pruneRequestHeadersCache(): void {
+  if (requestHeadersCache.size <= MAX_REQUEST_HEADER_CACHE) return;
+  const now = Date.now();
+  for (const [reqId, entry] of requestHeadersCache.entries()) {
+    if (now - entry.timestamp > REQUEST_HEADER_TTL_MS || requestHeadersCache.size > MAX_REQUEST_HEADER_CACHE) {
+      requestHeadersCache.delete(reqId);
+    }
+  }
+}
+
+function refreshTabMetadata(tabId: number): void {
+  if (tabId < 0 || !chrome.tabs?.get) return;
+  void chrome.tabs
+    .get(tabId)
+    .then((tab) => {
+      if (tab?.url) tabUrlMap.set(tabId, tab.url);
+      if (tab?.title) tabTitleMap.set(tabId, tab.title);
+    })
+    .catch(() => {
+      // Tab might not exist
+    });
+}
+
 async function updateTabBadge(tabId: number, count: number): Promise<void> {
   if (tabId < 0 || !chrome.action?.setBadgeText) return;
   try {
@@ -148,12 +185,18 @@ async function updateTabBadge(tabId: number, count: number): Promise<void> {
   }
 }
 
+function hasSubframeVideo(tabId: number): boolean {
+  const frames = tabSubframeVideoMap.get(tabId);
+  return Boolean(frames && frames.size > 0);
+}
+
 function notifyTabMedia(tabId: number, media: DetectedMedia[]): void {
   if (tabId < 0 || !chrome.tabs?.sendMessage) return;
   try {
     const maybePromise = chrome.tabs.sendMessage(tabId, {
       type: 'media_updated',
       media,
+      hasSubframeVideo: hasSubframeVideo(tabId),
     } satisfies ExtRuntimeMessage);
     if (maybePromise && typeof maybePromise.catch === 'function') {
       maybePromise.catch(() => {
@@ -168,6 +211,7 @@ function notifyTabMedia(tabId: number, media: DetectedMedia[]): void {
 function clearTabMedia(tabId: number): void {
   if (tabId < 0) return;
   tabMediaMap.delete(tabId);
+  tabSubframeVideoMap.delete(tabId);
   void updateTabBadge(tabId, 0);
   notifyTabMedia(tabId, []);
 }
@@ -254,6 +298,7 @@ async function handleDownloadCreated(item: chrome.downloads.DownloadItem): Promi
     referer: item.referrer || undefined,
     user_agent: navigator.userAgent,
     cookies,
+    show_dialog: true,
   };
 
   const result = await bridge.addDownload(payload);
@@ -305,6 +350,8 @@ async function handleContextMenuClick(
       cookies,
       media_type:
         info.mediaType === 'video' || info.mediaType === 'audio' ? info.mediaType : undefined,
+      show_dialog: true,
+      page_title: tab?.title || (tab?.id !== undefined ? tabTitleMap.get(tab.id) : undefined),
     };
     await bridge.addDownload(payload);
     return;
@@ -349,6 +396,7 @@ async function handleContextMenuClick(
           referer: pageReferer,
           user_agent: navigator.userAgent,
           cookies,
+          page_title: tab.title || undefined,
         });
       }
 
@@ -361,16 +409,53 @@ async function handleContextMenuClick(
   }
 }
 
-// 3. Video / Audio Stream Sniffer
+// 3. Video / Audio Stream Sniffer (WebRequest + Page Hook)
+function addDetectedMediaToTab(tabId: number, media: DetectedMedia): void {
+  const existing = tabMediaMap.get(tabId) ?? [];
+  const next = deduplicateMediaList(existing, media);
+  tabMediaMap.set(tabId, next);
+
+  void updateTabBadge(tabId, next.length);
+  notifyTabMedia(tabId, next);
+}
+
 chrome.webRequest.onBeforeRequest.addListener(
   (details) => {
     if (details.tabId >= 0 && details.type === 'main_frame') {
       tabUrlMap.set(details.tabId, details.url);
+      tabTitleMap.delete(details.tabId);
       clearTabMedia(details.tabId);
     }
   },
   { urls: ['http://*/*', 'https://*/*'], types: ['main_frame'] }
 );
+
+function handleSendHeaders(details: chrome.webRequest.WebRequestHeadersDetails): void {
+  if (details.tabId < 0 || !details.requestHeaders) return;
+
+  const referer = getHeaderValue(details.requestHeaders, 'referer');
+  const origin = getHeaderValue(details.requestHeaders, 'origin');
+  const userAgent = getHeaderValue(details.requestHeaders, 'user-agent');
+  const authorization = getHeaderValue(details.requestHeaders, 'authorization');
+
+  const headers: Record<string, string> = {};
+  if (referer) headers.Referer = referer;
+  if (origin) headers.Origin = origin;
+  if (userAgent) headers['User-Agent'] = userAgent;
+  if (authorization) headers.Authorization = authorization;
+
+  if (Object.keys(headers).length === 0) return;
+
+  requestHeadersCache.set(details.requestId, {
+    referer,
+    origin,
+    userAgent,
+    authorization,
+    headers,
+    timestamp: Date.now(),
+  });
+  pruneRequestHeadersCache();
+}
 
 function handleSniffResponse(details: chrome.webRequest.WebResponseHeadersDetails): void {
   if (details.tabId < 0) return;
@@ -381,18 +466,41 @@ function handleSniffResponse(details: chrome.webRequest.WebResponseHeadersDetail
   const contentType = getHeaderValue(details.responseHeaders, 'content-type');
   const rawLength = getHeaderValue(details.responseHeaders, 'content-length');
   const contentLength = rawLength ? Number.parseInt(rawLength, 10) : undefined;
+  const contentRange = getHeaderValue(details.responseHeaders, 'content-range');
   const cdHeader = getHeaderValue(details.responseHeaders, 'content-disposition');
   const cdFilename = parseContentDispositionFilename(cdHeader);
 
-  const classified = classifyMediaRequest(details.url, contentType, contentLength, cdFilename);
+  let pageTitle = tabTitleMap.get(details.tabId);
+  if (!pageTitle) {
+    refreshTabMetadata(details.tabId);
+  }
+
+  const classified = classifyMediaRequest(details.url, contentType, contentLength, {
+    contentRange,
+    filenameHint: cdFilename,
+    pageTitle,
+    requestType: details.type,
+  });
   if (!classified) return;
 
+  const cachedReqHeaders = requestHeadersCache.get(details.requestId);
   const referer =
-    details.documentUrl || details.initiator || tabUrlMap.get(details.tabId) || undefined;
+    cachedReqHeaders?.referer ||
+    details.documentUrl ||
+    details.initiator ||
+    tabUrlMap.get(details.tabId) ||
+    undefined;
+
+  const requestHeaders: Record<string, string> = {
+    ...(cachedReqHeaders?.headers ?? {}),
+  };
+  if (referer && !requestHeaders.Referer) {
+    requestHeaders.Referer = referer;
+  }
 
   const media: DetectedMedia = {
     id: `${details.tabId}:${classified.canonicalUrl}`,
-    url: details.url,
+    url: classified.url,
     canonicalUrl: classified.canonicalUrl,
     filename: classified.filename,
     format: classified.format,
@@ -401,39 +509,79 @@ function handleSniffResponse(details: chrome.webRequest.WebResponseHeadersDetail
     sizeBytes: classified.sizeBytes,
     quality: classified.quality,
     referer,
+    requestHeaders: Object.keys(requestHeaders).length > 0 ? requestHeaders : undefined,
+    pageTitle,
+    isSegment: classified.isSegment,
     tabId: details.tabId,
     detectedAt: Date.now(),
   };
 
-  const existing = tabMediaMap.get(details.tabId) ?? [];
-  const next = deduplicateMediaList(existing, media);
-  tabMediaMap.set(details.tabId, next);
-
-  void updateTabBadge(details.tabId, next.length);
-  notifyTabMedia(details.tabId, next);
+  addDetectedMediaToTab(details.tabId, media);
 }
 
-chrome.webRequest.onHeadersReceived.addListener(
-  handleSniffResponse,
-  { urls: ['http://*/*', 'https://*/*'] },
-  ['responseHeaders']
-);
+function registerWebRequestListeners(): void {
+  const filter: chrome.webRequest.RequestFilter = { urls: ['http://*/*', 'https://*/*'] };
 
-chrome.webRequest.onResponseStarted.addListener(
-  handleSniffResponse,
-  { urls: ['http://*/*', 'https://*/*'] },
-  ['responseHeaders']
-);
+  if (chrome.webRequest.onSendHeaders) {
+    try {
+      chrome.webRequest.onSendHeaders.addListener(handleSendHeaders, filter, [
+        'requestHeaders',
+        'extraHeaders',
+      ]);
+    } catch {
+      try {
+        chrome.webRequest.onSendHeaders.addListener(handleSendHeaders, filter, ['requestHeaders']);
+      } catch {
+        // Ignore if unsupported
+      }
+    }
+  }
+
+  for (const eventTarget of [chrome.webRequest.onHeadersReceived, chrome.webRequest.onResponseStarted]) {
+    if (!eventTarget) continue;
+    try {
+      eventTarget.addListener(handleSniffResponse, filter, ['responseHeaders', 'extraHeaders']);
+    } catch {
+      eventTarget.addListener(handleSniffResponse, filter, ['responseHeaders']);
+    }
+  }
+
+  chrome.webRequest.onCompleted?.addListener(
+    (details) => {
+      requestHeadersCache.delete(details.requestId);
+    },
+    filter
+  );
+  chrome.webRequest.onErrorOccurred?.addListener(
+    (details) => {
+      requestHeadersCache.delete(details.requestId);
+    },
+    filter
+  );
+}
+
+registerWebRequestListeners();
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabMediaMap.delete(tabId);
   tabUrlMap.delete(tabId);
+  tabTitleMap.delete(tabId);
+  tabSubframeVideoMap.delete(tabId);
 });
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.url) {
     tabUrlMap.set(tabId, changeInfo.url);
   }
+  if (changeInfo.title) {
+    tabTitleMap.set(tabId, changeInfo.title);
+  } else if (tab?.title) {
+    tabTitleMap.set(tabId, tab.title);
+  }
+});
+
+chrome.tabs.onActivated?.addListener(({ tabId }) => {
+  refreshTabMetadata(tabId);
 });
 
 // 4. Runtime Message Router (Content Script + Popup)
@@ -453,11 +601,89 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
 
     case 'get_content_init': {
       const tabId = sender.tab?.id;
+      if (tabId !== undefined && sender.tab?.title && sender.frameId === 0) {
+        tabTitleMap.set(tabId, sender.tab.title);
+      }
       void loadSettings().then((settings) => {
         const media = tabId !== undefined ? tabMediaMap.get(tabId) ?? [] : [];
-        sendResponse({ settings, media });
+        sendResponse({
+          settings,
+          media,
+          hasSubframeVideo: tabId !== undefined ? hasSubframeVideo(tabId) : false,
+        });
       });
       return true;
+    }
+
+    case 'page_media_detected': {
+      const tabId = sender.tab?.id;
+      if (tabId === undefined || tabId < 0) {
+        sendResponse({ ok: false });
+        return false;
+      }
+      if (message.pageTitle && (sender.frameId === 0 || !tabTitleMap.has(tabId))) {
+        tabTitleMap.set(tabId, message.pageTitle);
+      } else if (sender.tab?.title && !tabTitleMap.has(tabId)) {
+        tabTitleMap.set(tabId, sender.tab.title);
+      }
+
+      const pageTitle = tabTitleMap.get(tabId) || message.pageTitle || sender.tab?.title;
+      const classified = classifyMediaRequest(message.url, message.contentType, message.contentLength, {
+        contentRange: message.contentRange,
+        pageTitle,
+      });
+
+      if (!classified) {
+        sendResponse({ ok: false });
+        return false;
+      }
+
+      const referer = sender.tab?.url || tabUrlMap.get(tabId) || sender.url || undefined;
+      const media: DetectedMedia = {
+        id: `${tabId}:${classified.canonicalUrl}`,
+        url: classified.url,
+        canonicalUrl: classified.canonicalUrl,
+        filename: classified.filename,
+        format: classified.format,
+        mediaType: classified.mediaType,
+        contentType: classified.contentType,
+        sizeBytes: classified.sizeBytes,
+        quality: classified.quality,
+        referer,
+        requestHeaders: referer ? { Referer: referer } : undefined,
+        pageTitle,
+        isSegment: classified.isSegment,
+        frameId: sender.frameId,
+        tabId,
+        detectedAt: Date.now(),
+      };
+
+      addDetectedMediaToTab(tabId, media);
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    case 'frame_video_state': {
+      const tabId = sender.tab?.id;
+      const frameId = sender.frameId;
+      if (tabId !== undefined && tabId >= 0 && frameId !== undefined && frameId > 0) {
+        let frames = tabSubframeVideoMap.get(tabId);
+        if (!frames) {
+          frames = new Set<number>();
+          tabSubframeVideoMap.set(tabId, frames);
+        }
+        const prevHas = frames.size > 0;
+        if (message.hasVideo) {
+          frames.add(frameId);
+        } else {
+          frames.delete(frameId);
+        }
+        if (prevHas !== (frames.size > 0)) {
+          notifyTabMedia(tabId, tabMediaMap.get(tabId) ?? []);
+        }
+      }
+      sendResponse({ ok: true });
+      return false;
     }
 
     case 'download_media': {
@@ -465,14 +691,27 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
         await loadSettings();
         const media = message.media;
         const cookies = await collectCookiesForUrl(media.url);
+        const pageTitle =
+          media.pageTitle || tabTitleMap.get(media.tabId) || sender.tab?.title || undefined;
+        const referer =
+          media.referer ||
+          media.requestHeaders?.Referer ||
+          sender.tab?.url ||
+          tabUrlMap.get(media.tabId) ||
+          undefined;
+        const userAgent = media.requestHeaders?.['User-Agent'] || navigator.userAgent;
+
         const payload: DownloadPayload = {
           url: media.url,
           filename: media.filename,
-          referer: media.referer || sender.tab?.url || undefined,
-          user_agent: navigator.userAgent,
+          referer,
+          user_agent: userAgent,
           cookies,
+          headers: media.requestHeaders,
           media_type: media.mediaType,
           quality: media.quality,
+          show_dialog: true,
+          page_title: pageTitle,
         };
         const res = await bridge.addDownload(payload);
         sendResponse(res);

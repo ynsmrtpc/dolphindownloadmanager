@@ -1,6 +1,8 @@
 import { Component, StrictMode, type ErrorInfo, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
+import { StandaloneFileInfoWindow } from "./components/StandaloneFileInfoWindow";
+import { StandaloneProgressWindow } from "./components/StandaloneProgressWindow";
 import "./index.css";
 
 interface ErrorBoundaryState {
@@ -63,10 +65,25 @@ if (!rootEl) {
   throw new Error("Root element #root not found");
 }
 
+function resolveWindowView(): ReactNode {
+  const params = new URLSearchParams(window.location.search);
+  const mode = params.get("window");
+
+  if (mode === "file-info") {
+    const token = params.get("token") ?? "";
+    return <StandaloneFileInfoWindow token={token} />;
+  }
+
+  if (mode === "progress") {
+    const taskId = params.get("taskId") ?? "";
+    return <StandaloneProgressWindow taskId={taskId} />;
+  }
+
+  return <App />;
+}
+
 createRoot(rootEl).render(
   <StrictMode>
-    <ErrorBoundary>
-      <App />
-    </ErrorBoundary>
-  </StrictMode>
+    <ErrorBoundary>{resolveWindowView()}</ErrorBoundary>
+  </StrictMode>,
 );

@@ -5,7 +5,7 @@ use ddm_core::engine::DownloadEngine;
 use ddm_core::media::find_ffmpeg;
 use ddm_core::queue::{QueueExecutor, QueueScheduler};
 use ddm_core::{Database, DdmResult, DownloadStatus};
-use ddm_ipc::{default_socket_path, DEFAULT_HTTP_BRIDGE_ADDR};
+use ddm_ipc::{default_socket_path, BrowserDownloadPayload, DEFAULT_HTTP_BRIDGE_ADDR};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,6 +54,7 @@ pub struct AppState {
     pub engine: Arc<DownloadEngine>,
     pub scheduler: Arc<QueueScheduler>,
     pub grabber_jobs: Arc<RwLock<HashMap<String, CancellationToken>>>,
+    pub pending_browser_downloads: Arc<RwLock<HashMap<String, BrowserDownloadPayload>>>,
     pub ipc_socket_path: String,
     pub http_bridge_addr: Arc<StdRwLock<String>>,
     pub bridge_running: Arc<AtomicBool>,
@@ -96,6 +97,7 @@ impl AppState {
             engine,
             scheduler,
             grabber_jobs: Arc::new(RwLock::new(HashMap::new())),
+            pending_browser_downloads: Arc::new(RwLock::new(HashMap::new())),
             ipc_socket_path: default_socket_path().to_string_lossy().into_owned(),
             http_bridge_addr: Arc::new(StdRwLock::new(DEFAULT_HTTP_BRIDGE_ADDR.to_string())),
             bridge_running: Arc::new(AtomicBool::new(false)),

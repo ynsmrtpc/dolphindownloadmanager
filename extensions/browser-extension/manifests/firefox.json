@@ -36,7 +36,8 @@
     "webRequest",
     "storage",
     "tabs",
-    "activeTab"
+    "activeTab",
+    "scripting"
   ],
   "host_permissions": [
     "<all_urls>",
@@ -46,8 +47,14 @@
     {
       "matches": ["http://*/*", "https://*/*"],
       "js": ["content/video_panel.js"],
-      "run_at": "document_idle",
-      "all_frames": false
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["content/page_hook.js"],
+      "matches": ["http://*/*", "https://*/*"]
     }
   ]
 }

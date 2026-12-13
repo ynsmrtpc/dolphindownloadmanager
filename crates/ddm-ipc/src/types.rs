@@ -50,6 +50,10 @@ pub struct BrowserDownloadPayload {
     pub media_type: Option<String>,
     #[serde(default)]
     pub quality: Option<String>,
+    #[serde(default)]
+    pub show_dialog: Option<bool>,
+    #[serde(default)]
+    pub page_title: Option<String>,
 }
 
 impl BrowserDownloadPayload {
@@ -64,6 +68,8 @@ impl BrowserDownloadPayload {
             headers: HashMap::new(),
             media_type: None,
             quality: None,
+            show_dialog: None,
+            page_title: None,
         }
     }
 
@@ -75,7 +81,16 @@ impl BrowserDownloadPayload {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+            .map(ToString::to_string)
+            .or_else(|| {
+                self.page_title.as_deref().and_then(|title| {
+                    derive_filename_from_page_title(
+                        title,
+                        &self.url,
+                        self.media_type.as_deref(),
+                    )
+                })
+            });
         req.referer = self
             .referer
             .as_deref()
@@ -97,6 +112,97 @@ impl BrowserDownloadPayload {
         req.headers = self.headers.clone();
         req.start_immediately = true;
         req
+    }
+}
+
+fn derive_filename_from_page_title(
+    raw_title: &str,
+    url: &str,
+    media_type: Option<&str>,
+) -> Option<String> {
+    let replaced: String = raw_title
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+
+    let collapsed = replaced
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = collapsed.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return None;
+    }
+
+    let truncated = if trimmed.chars().count() > 120 {
+        let end = trimmed
+            .char_indices()
+            .nth(120)
+            .map(|(idx, _)| idx)
+            .unwrap_or(trimmed.len());
+        trimmed[..end].trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+    } else {
+        trimmed
+    };
+
+    if truncated.is_empty() {
+        return None;
+    }
+
+    if let Some(ext) = infer_extension(url, media_type) {
+        let suffix = format!(".{ext}");
+        if truncated
+            .to_ascii_lowercase()
+            .ends_with(&suffix.to_ascii_lowercase())
+        {
+            Some(truncated.to_string())
+        } else {
+            Some(format!("{truncated}{suffix}"))
+        }
+    } else {
+        Some(truncated.to_string())
+    }
+}
+
+fn infer_extension(url: &str, media_type: Option<&str>) -> Option<String> {
+    let without_frag = url.trim().split('#').next().unwrap_or("");
+    let without_query = without_frag.split('?').next().unwrap_or("");
+    let path_part = if let Some((_, rest)) = without_query.split_once("://") {
+        rest.split_once('/').map(|(_, p)| p).unwrap_or("")
+    } else {
+        without_query
+    };
+    if let Some(last) = path_part.rsplit('/').find(|p| !p.is_empty()) {
+        if let Some((_, ext)) = last.rsplit_once('.') {
+            let lower = ext.to_ascii_lowercase();
+            if matches!(lower.as_str(), "m3u8" | "m3u" | "mpd") {
+                return Some("mp4".to_string());
+            }
+            if (1..=6).contains(&lower.len())
+                && lower.chars().all(|c| c.is_ascii_alphanumeric())
+                && !matches!(
+                    lower.as_str(),
+                    "php" | "html" | "htm" | "asp" | "aspx" | "jsp" | "cgi"
+                )
+            {
+                return Some(lower);
+            }
+        }
+    }
+
+    let mt = media_type?.trim().to_ascii_lowercase();
+    match mt.as_str() {
+        "hls" | "dash" | "video" | "mp4" | "video/mp4" => Some("mp4".to_string()),
+        "webm" | "video/webm" => Some("webm".to_string()),
+        "audio" | "m4a" | "audio/mp4" => Some("m4a".to_string()),
+        "mp3" | "audio/mpeg" => Some("mp3".to_string()),
+        _ => None,
     }
 }
 
@@ -128,6 +234,7 @@ pub struct StatusSummary {
 /// Tagged IPC request envelope matching the Native Messaging JSON contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum IpcRequest {
     Ping,
     AddDownload { payload: BrowserDownloadPayload },
@@ -146,7 +253,7 @@ pub enum IpcResponse {
     },
     DownloadAdded {
         ok: bool,
-        task_id: Uuid,
+        task_id: String,
     },
     BatchAdded {
         ok: bool,
@@ -183,8 +290,11 @@ impl IpcResponse {
     }
 
     /// Creates a `DownloadAdded` response.
-    pub fn download_added(task_id: Uuid) -> Self {
-        Self::DownloadAdded { ok: true, task_id }
+    pub fn download_added(task_id: impl ToString) -> Self {
+        Self::DownloadAdded {
+            ok: true,
+            task_id: task_id.to_string(),
+        }
     }
 
     /// Creates a `BatchAdded` response.

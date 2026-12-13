@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import type { UnlistenFn } from "@tauri-apps/api/event";
-import { ddmApi } from "../api/tauri";
+import { ddmApi, isTauriRuntime } from "../api/tauri";
 import { getDict } from "../i18n";
 import type {
   AppInfoDto,
@@ -340,8 +340,16 @@ export const useDdmStore = create<DdmStore>((set, get) => ({
   selectAllVisible: (visibleIds) => set({ selectedIds: [...visibleIds] }),
   clearSelection: () => set({ selectedIds: [], lastSelectedId: null }),
 
-  openModal: (activeModal) => set({ activeModal }),
-  openProgressDialog: (progressDialogTaskId) => set({ progressDialogTaskId }),
+  openModal: (modal) => set({ activeModal: modal }),
+  openProgressDialog: (progressDialogTaskId) => {
+    if (progressDialogTaskId && isTauriRuntime()) {
+      void ddmApi.openDownloadWindow(progressDialogTaskId).catch(() => {
+        set({ progressDialogTaskId });
+      });
+      return;
+    }
+    set({ progressDialogTaskId });
+  },
   dismissClipboardPrompt: () => set({ clipboardPromptUrl: null }),
 
   dismissToast: (id) =>

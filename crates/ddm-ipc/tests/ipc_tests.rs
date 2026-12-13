@@ -311,6 +311,8 @@ async fn http_bridge_endpoints_cors_and_fallback() {
                 headers: HashMap::new(),
                 media_type: None,
                 quality: None,
+                show_dialog: None,
+                page_title: None,
             },
         })
         .await
@@ -334,5 +336,92 @@ async fn engine_ipc_handler_reports_status() {
     assert_eq!(status.active_downloads, 0);
     assert_eq!(status.total_speed_bps, 0);
 
+    engine.shutdown().await;
+}
+
+#[test]
+fn page_title_derives_sanitized_filename_when_filename_missing() {
+    let mut payload = BrowserDownloadPayload::new("https://cdn.example.com/hls/master.m3u8?token=1");
+    payload.page_title = Some("  My: Cool / Video? *Title* <1080p>  ".to_string());
+    payload.media_type = Some("hls".to_string());
+
+    let req = payload.to_new_download_request();
+    assert_eq!(
+        req.filename.as_deref(),
+        Some("My Cool Video Title 1080p.mp4")
+    );
+
+    // Explicit filename takes precedence over page_title
+    payload.filename = Some("explicit_name.mkv".to_string());
+    let req2 = payload.to_new_download_request();
+    assert_eq!(req2.filename.as_deref(), Some("explicit_name.mkv"));
+
+    // Path traversal / pure punctuation page_title yields None
+    let mut bad = BrowserDownloadPayload::new("https://example.com/file.zip");
+    bad.page_title = Some("///..\\\\:".to_string());
+    assert_eq!(bad.to_new_download_request().filename, None);
+}
+
+#[tokio::test]
+async fn engine_ipc_handler_dialog_notifier_flow() {
+    let db = Arc::new(Database::in_memory().unwrap());
+    let engine = DownloadEngine::new(db.clone());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let handler = Arc::new(EngineIpcHandler::new(engine.clone()).with_dialog_notifier(tx));
+
+    let cancel = CancellationToken::new();
+    let bridge = LocalHttpBridge::bind("127.0.0.1:0".parse().unwrap(), handler.clone())
+        .await
+        .unwrap();
+    let addr = bridge.local_addr();
+    let bridge_handle = bridge.spawn(cancel.clone());
+
+    // 1. Default show_dialog (None / true) forwards to UI notifier and returns "dialog-pending"
+    let mut payload = BrowserDownloadPayload::new("https://example.com/movie.mp4");
+    payload.page_title = Some("Example Movie".to_string());
+
+    let client = IpcClient::with_socket(temp_socket_path("dialog")).with_http_addr(Some(addr));
+    let resp = client
+        .send_http(&IpcRequest::AddDownload {
+            payload: payload.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        resp,
+        IpcResponse::DownloadAdded {
+            ok: true,
+            task_id: "dialog-pending".to_string(),
+        }
+    );
+
+    let received = rx.try_recv().expect("dialog notifier should receive payload");
+    assert_eq!(received.url, "https://example.com/movie.mp4");
+    assert_eq!(received.page_title.as_deref(), Some("Example Movie"));
+    assert!(
+        db.list_downloads(None, None, None).unwrap().is_empty(),
+        "download must NOT be auto-started while waiting for dialog"
+    );
+
+    // 2. Explicit show_dialog: Some(false) bypasses dialog and adds download immediately
+    let mut immediate = BrowserDownloadPayload::new("http://127.0.0.1:1/nonexistent.bin");
+    immediate.show_dialog = Some(false);
+    let resp2 = client
+        .send_http(&IpcRequest::AddDownload { payload: immediate })
+        .await
+        .unwrap();
+    match resp2 {
+        IpcResponse::DownloadAdded { ok, task_id } => {
+            assert!(ok);
+            assert_ne!(task_id, "dialog-pending");
+            assert!(Uuid::parse_str(&task_id).is_ok());
+        }
+        other => panic!("expected DownloadAdded with UUID, got {other:?}"),
+    }
+    assert!(rx.try_recv().is_err(), "show_dialog=false must not notify dialog");
+    assert_eq!(db.list_downloads(None, None, None).unwrap().len(), 1);
+
+    cancel.cancel();
+    bridge_handle.await.unwrap().unwrap();
     engine.shutdown().await;
 }

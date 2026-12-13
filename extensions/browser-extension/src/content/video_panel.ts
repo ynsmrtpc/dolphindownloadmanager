@@ -21,15 +21,30 @@ if (!window.__ddmVideoPanelInjected) {
 
 function initDolphinContentScript(): void {
   const HOST_ID = 'ddm-video-panel-host';
+  const isTopFrame = (() => {
+    try {
+      return window.self === window.top;
+    } catch {
+      return false;
+    }
+  })();
 
   let settings: ExtensionSettings = { ...DEFAULT_SETTINGS };
   let detectedMedia: DetectedMedia[] = [];
+  let hasSubframeVideo = false;
   let isExpanded = false;
   let dismissedForUrl: string | null = null;
   let bypassHeld = false;
 
   let hostEl: HTMLDivElement | null = null;
   let shadowRoot: ShadowRoot | null = null;
+  let activeVideoEl: HTMLVideoElement | null = null;
+  let videoResizeObserver: ResizeObserver | null = null;
+  let lastReportedSubframeHasVideo = false;
+  let positionRafId: number | null = null;
+  let scanTimerId: ReturnType<typeof setTimeout> | null = null;
+
+  const reportedPageUrls = new Set<string>();
 
   function sendMessageSafe<T = unknown>(msg: ExtRuntimeMessage): Promise<T | undefined> {
     return new Promise((resolve) => {
@@ -52,6 +67,82 @@ function initDolphinContentScript(): void {
       }
     });
   }
+
+  // --- Firefox / Fallback MAIN-world Page Hook Injection ---
+  function ensurePageHookInjected(): void {
+    try {
+      if (document.documentElement?.dataset?.ddmPageHook === '1') {
+        return;
+      }
+      if (!chrome.runtime?.getURL) return;
+      const script = document.createElement('script');
+      script.src = chrome.runtime.getURL('content/page_hook.js');
+      script.async = false;
+      script.onload = () => {
+        script.remove();
+        window.postMessage({ __ddm_flush: true }, '*');
+      };
+      script.onerror = () => {
+        script.remove();
+      };
+      const target = document.head || document.documentElement;
+      if (target) {
+        target.appendChild(script);
+      }
+    } catch {
+      // Ignore injection failure on restricted pages
+    }
+  }
+
+  function reportDetectedMediaUrl(data: {
+    url: string;
+    contentType?: string;
+    contentLength?: number;
+    contentRange?: string;
+    source?: string;
+  }): void {
+    if (!data.url || !isHttpUrl(data.url)) return;
+    const dedupKey = `${data.url}|${data.contentType ?? ''}|${data.contentRange ?? ''}|${data.contentLength ?? ''}`;
+    if (reportedPageUrls.has(dedupKey)) return;
+    if (reportedPageUrls.size > 300) {
+      reportedPageUrls.clear();
+    }
+    reportedPageUrls.add(dedupKey);
+
+    void sendMessageSafe({
+      type: 'page_media_detected',
+      url: data.url,
+      contentType: data.contentType,
+      contentLength: data.contentLength,
+      contentRange: data.contentRange,
+      source: data.source,
+      pageTitle: document.title || undefined,
+    });
+  }
+
+  window.addEventListener('message', (event) => {
+    if (event.source !== window || !event.data || typeof event.data !== 'object') return;
+    const payload = event.data as {
+      __ddm_media?: boolean;
+      url?: string;
+      contentType?: string;
+      contentLength?: number;
+      contentRange?: string;
+      source?: string;
+    };
+    if (payload.__ddm_media === true && typeof payload.url === 'string') {
+      reportDetectedMediaUrl({
+        url: payload.url,
+        contentType: payload.contentType,
+        contentLength: payload.contentLength,
+        contentRange: payload.contentRange,
+        source: payload.source,
+      });
+    }
+  });
+
+  ensurePageHookInjected();
+  window.postMessage({ __ddm_flush: true }, '*');
 
   // --- Bypass Hold-Key Tracking ---
   function matchesBypassKey(e: KeyboardEvent, key: BypassKey): boolean {
@@ -105,7 +196,7 @@ function initDolphinContentScript(): void {
     }
   });
 
-  // --- Page Link Collection ---
+  // --- Page Link Collection & DOM Media Scanning ---
   function collectPageLinks(): PageLinkItem[] {
     const results: PageLinkItem[] = [];
     const seen = new Set<string>();
@@ -142,6 +233,152 @@ function initDolphinContentScript(): void {
     return results;
   }
 
+  function scanDomMediaElements(): void {
+    const elements = document.querySelectorAll<HTMLVideoElement | HTMLAudioElement | HTMLSourceElement>(
+      'video, audio, video source, audio source'
+    );
+
+    elements.forEach((el) => {
+      const candidates = [
+        'currentSrc' in el ? el.currentSrc : '',
+        'src' in el ? el.src : '',
+        el.getAttribute('src') ?? '',
+        el.getAttribute('data-src') ?? '',
+        el.getAttribute('data-video-url') ?? '',
+      ];
+
+      for (const raw of candidates) {
+        if (!raw) continue;
+        try {
+          const resolved = new URL(raw, document.baseURI).toString();
+          if (isHttpUrl(resolved)) {
+            const typeAttr = el.getAttribute('type') ?? undefined;
+            reportDetectedMediaUrl({
+              url: resolved,
+              contentType: typeAttr,
+              source: 'dom',
+            });
+          }
+        } catch {
+          // Ignore malformed src
+        }
+      }
+    });
+  }
+
+  // --- Active <video> Element Detection & IDM-Style Anchoring ---
+  function isElementVisible(el: HTMLElement): boolean {
+    try {
+      const style = window.getComputedStyle(el);
+      if (
+        style.display === 'none' ||
+        style.visibility === 'hidden' ||
+        Number.parseFloat(style.opacity || '1') <= 0.05
+      ) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+    return true;
+  }
+
+  function findBestAnchorVideo(): { video: HTMLVideoElement; rect: DOMRect } | null {
+    const videos = document.querySelectorAll<HTMLVideoElement>('video');
+    let bestPlaying: { video: HTMLVideoElement; rect: DOMRect; area: number } | null = null;
+    let bestVisible: { video: HTMLVideoElement; rect: DOMRect; area: number } | null = null;
+
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+
+    videos.forEach((video) => {
+      if (!isElementVisible(video)) return;
+      const rect = video.getBoundingClientRect();
+      if (rect.width < 200 || rect.height < 120) return;
+
+      const inViewport =
+        rect.bottom > 24 && rect.top < vh - 24 && rect.right > 24 && rect.left < vw - 24;
+      if (!inViewport) return;
+
+      const area = rect.width * rect.height;
+      const isPlaying = !video.paused && !video.ended && video.readyState >= 2;
+
+      if (isPlaying && (!bestPlaying || area > bestPlaying.area)) {
+        bestPlaying = { video, rect, area };
+      }
+      if (!bestVisible || area > bestVisible.area) {
+        bestVisible = { video, rect, area };
+      }
+    });
+
+    const chosen = bestPlaying ?? bestVisible;
+    return chosen ? { video: chosen.video, rect: chosen.rect } : null;
+  }
+
+  function syncVideoResizeObserver(video: HTMLVideoElement | null): void {
+    if (activeVideoEl === video) return;
+    if (videoResizeObserver) {
+      videoResizeObserver.disconnect();
+      videoResizeObserver = null;
+    }
+    activeVideoEl = video;
+    if (video && typeof ResizeObserver !== 'undefined') {
+      videoResizeObserver = new ResizeObserver(() => {
+        scheduleReposition();
+      });
+      videoResizeObserver.observe(video);
+    }
+  }
+
+  function updateSubframeVideoState(hasVideo: boolean): void {
+    if (isTopFrame) return;
+    if (lastReportedSubframeHasVideo === hasVideo) return;
+    lastReportedSubframeHasVideo = hasVideo;
+    void sendMessageSafe({ type: 'frame_video_state', hasVideo });
+  }
+
+  function applyHostPosition(): void {
+    const anchor = findBestAnchorVideo();
+    syncVideoResizeObserver(anchor?.video ?? null);
+    updateSubframeVideoState(Boolean(anchor));
+
+    if (!hostEl) return;
+
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+
+    if (anchor) {
+      const { rect } = anchor;
+      const top = Math.max(8, Math.min(rect.top + 10, vh - (isExpanded ? 260 : 48)));
+      const right = Math.max(8, Math.min(vw - rect.right + 10, vw - 190));
+      hostEl.style.top = `${Math.round(top)}px`;
+      hostEl.style.right = `${Math.round(right)}px`;
+      hostEl.style.bottom = 'auto';
+      hostEl.style.left = 'auto';
+    } else {
+      hostEl.style.top = 'auto';
+      hostEl.style.left = 'auto';
+      hostEl.style.right = '20px';
+      hostEl.style.bottom = '20px';
+    }
+  }
+
+  function scheduleReposition(): void {
+    if (positionRafId !== null) return;
+    positionRafId = window.requestAnimationFrame(() => {
+      positionRafId = null;
+      const hadAnchor = Boolean(activeVideoEl);
+      const anchor = findBestAnchorVideo();
+      const hasAnchor = Boolean(anchor);
+
+      if (!isTopFrame && hadAnchor !== hasAnchor) {
+        renderPanel();
+        return;
+      }
+      applyHostPosition();
+    });
+  }
+
   // --- Shadow DOM Floating Video Panel ---
   const DOLPHIN_SVG = `
     <svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true">
@@ -161,6 +398,7 @@ function initDolphinContentScript(): void {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
       color: #f8fafc;
       pointer-events: auto;
+      transition: top 0.12s ease-out, right 0.12s ease-out;
     }
 
     * {
@@ -171,11 +409,12 @@ function initDolphinContentScript(): void {
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
-      border: 1px solid rgba(56, 189, 248, 0.45);
+      background: linear-gradient(135deg, rgba(15, 23, 42, 0.94) 0%, rgba(30, 41, 59, 0.94) 100%);
+      backdrop-filter: blur(10px);
+      border: 1px solid rgba(56, 189, 248, 0.55);
       border-radius: 9999px;
-      padding: 8px 10px 8px 12px;
-      box-shadow: 0 10px 28px rgba(2, 6, 23, 0.45), 0 0 0 1px rgba(14, 165, 233, 0.15);
+      padding: 6px 8px 6px 10px;
+      box-shadow: 0 10px 28px rgba(2, 6, 23, 0.52), 0 0 0 1px rgba(14, 165, 233, 0.2);
       cursor: pointer;
       user-select: none;
       transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
@@ -183,16 +422,16 @@ function initDolphinContentScript(): void {
 
     .ddm-pill:hover {
       transform: translateY(-1px);
-      border-color: rgba(56, 189, 248, 0.8);
-      box-shadow: 0 14px 32px rgba(2, 132, 199, 0.32);
+      border-color: rgba(56, 189, 248, 0.9);
+      box-shadow: 0 14px 32px rgba(2, 132, 199, 0.36);
     }
 
     .ddm-logo {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      width: 24px;
-      height: 24px;
+      width: 22px;
+      height: 22px;
       border-radius: 9999px;
       background: linear-gradient(135deg, #0284c7, #06b6d4);
       color: #ffffff;
@@ -200,7 +439,7 @@ function initDolphinContentScript(): void {
     }
 
     .ddm-pill-label {
-      font-size: 13px;
+      font-size: 12.5px;
       font-weight: 600;
       color: #f8fafc;
       letter-spacing: -0.01em;
@@ -211,9 +450,9 @@ function initDolphinContentScript(): void {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      min-width: 20px;
-      height: 20px;
-      padding: 0 6px;
+      min-width: 19px;
+      height: 19px;
+      padding: 0 5px;
       border-radius: 9999px;
       background: #0ea5e9;
       color: #ffffff;
@@ -225,13 +464,13 @@ function initDolphinContentScript(): void {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      width: 22px;
-      height: 22px;
+      width: 20px;
+      height: 20px;
       border: none;
       border-radius: 9999px;
-      background: rgba(148, 163, 184, 0.14);
+      background: rgba(148, 163, 184, 0.16);
       color: #cbd5e1;
-      font-size: 14px;
+      font-size: 13px;
       line-height: 1;
       cursor: pointer;
       transition: background 0.14s ease, color 0.14s ease;
@@ -243,13 +482,13 @@ function initDolphinContentScript(): void {
     }
 
     .ddm-card {
-      width: 340px;
-      max-width: calc(100vw - 32px);
+      width: 350px;
+      max-width: calc(100vw - 24px);
       background: rgba(15, 23, 42, 0.96);
       backdrop-filter: blur(12px);
-      border: 1px solid rgba(56, 189, 248, 0.35);
+      border: 1px solid rgba(56, 189, 248, 0.4);
       border-radius: 14px;
-      box-shadow: 0 18px 42px rgba(2, 6, 23, 0.6);
+      box-shadow: 0 18px 42px rgba(2, 6, 23, 0.65);
       overflow: hidden;
     }
 
@@ -258,7 +497,7 @@ function initDolphinContentScript(): void {
       align-items: center;
       justify-content: space-between;
       padding: 10px 12px;
-      background: linear-gradient(135deg, rgba(2, 132, 199, 0.22), rgba(6, 182, 212, 0.12));
+      background: linear-gradient(135deg, rgba(2, 132, 199, 0.24), rgba(6, 182, 212, 0.12));
       border-bottom: 1px solid rgba(148, 163, 184, 0.16);
     }
 
@@ -297,8 +536,8 @@ function initDolphinContentScript(): void {
       gap: 8px;
       padding: 8px 10px;
       border-radius: 10px;
-      background: rgba(30, 41, 59, 0.75);
-      border: 1px solid rgba(148, 163, 184, 0.12);
+      background: rgba(30, 41, 59, 0.78);
+      border: 1px solid rgba(148, 163, 184, 0.14);
     }
 
     .ddm-item-info {
@@ -348,7 +587,7 @@ function initDolphinContentScript(): void {
     .ddm-dl-btn {
       border: none;
       border-radius: 8px;
-      padding: 6px 10px;
+      padding: 6px 11px;
       font-size: 11px;
       font-weight: 600;
       background: linear-gradient(135deg, #0284c7, #06b6d4);
@@ -395,12 +634,28 @@ function initDolphinContentScript(): void {
     return `ddm-badge ddm-badge-${format.toLowerCase()}`;
   }
 
+  function shouldRenderInThisFrame(): boolean {
+    const anchor = findBestAnchorVideo();
+    syncVideoResizeObserver(anchor?.video ?? null);
+    updateSubframeVideoState(Boolean(anchor));
+
+    if (!settings.showVideoPanel || detectedMedia.length === 0) {
+      return false;
+    }
+    if (dismissedForUrl === window.location.href) {
+      return false;
+    }
+    if (!isTopFrame) {
+      return Boolean(anchor);
+    }
+    if (!anchor && hasSubframeVideo) {
+      return false;
+    }
+    return true;
+  }
+
   function renderPanel(): void {
-    if (
-      !settings.showVideoPanel ||
-      detectedMedia.length === 0 ||
-      dismissedForUrl === window.location.href
-    ) {
+    if (!shouldRenderInThisFrame()) {
       removeShadowHost();
       return;
     }
@@ -417,7 +672,7 @@ function initDolphinContentScript(): void {
     if (!isExpanded) {
       const pill = document.createElement('div');
       pill.className = 'ddm-pill';
-      pill.title = 'Click to view detected video/audio streams';
+      pill.title = 'Dolphin Download Manager — Algılanan video/ses akışlarını göster';
 
       const logo = document.createElement('span');
       logo.className = 'ddm-logo';
@@ -425,7 +680,7 @@ function initDolphinContentScript(): void {
 
       const label = document.createElement('span');
       label.className = 'ddm-pill-label';
-      label.textContent = 'Download This Video';
+      label.textContent = 'Bu Videoyu İndir';
 
       const count = document.createElement('span');
       count.className = 'ddm-count';
@@ -435,7 +690,7 @@ function initDolphinContentScript(): void {
       dismissBtn.type = 'button';
       dismissBtn.className = 'ddm-icon-btn';
       dismissBtn.textContent = '×';
-      dismissBtn.title = 'Dismiss';
+      dismissBtn.title = 'Kapat';
       dismissBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         dismissedForUrl = window.location.href;
@@ -449,6 +704,7 @@ function initDolphinContentScript(): void {
 
       pill.append(logo, label, count, dismissBtn);
       root.appendChild(pill);
+      applyHostPosition();
       return;
     }
 
@@ -478,7 +734,7 @@ function initDolphinContentScript(): void {
     collapseBtn.type = 'button';
     collapseBtn.className = 'ddm-icon-btn';
     collapseBtn.textContent = '−';
-    collapseBtn.title = 'Collapse';
+    collapseBtn.title = 'Küçült';
     collapseBtn.addEventListener('click', () => {
       isExpanded = false;
       renderPanel();
@@ -488,7 +744,7 @@ function initDolphinContentScript(): void {
     dismissBtn.type = 'button';
     dismissBtn.className = 'ddm-icon-btn';
     dismissBtn.textContent = '×';
-    dismissBtn.title = 'Dismiss';
+    dismissBtn.title = 'Kapat';
     dismissBtn.addEventListener('click', () => {
       dismissedForUrl = window.location.href;
       isExpanded = false;
@@ -534,22 +790,22 @@ function initDolphinContentScript(): void {
       const dlBtn = document.createElement('button');
       dlBtn.type = 'button';
       dlBtn.className = 'ddm-dl-btn';
-      dlBtn.textContent = 'Download';
+      dlBtn.textContent = 'İndir';
       dlBtn.addEventListener('click', async () => {
         dlBtn.disabled = true;
-        dlBtn.textContent = 'Sending...';
+        dlBtn.textContent = 'Gönderiliyor...';
         const res = await sendMessageSafe<{ ok?: boolean }>({
           type: 'download_media',
           media: item,
         });
         if (res?.ok) {
-          dlBtn.textContent = 'Sent ✓';
+          dlBtn.textContent = 'Gönderildi ✓';
         } else {
-          dlBtn.textContent = 'Offline';
+          dlBtn.textContent = 'DDM Kapalı';
         }
         setTimeout(() => {
           dlBtn.disabled = false;
-          dlBtn.textContent = 'Download';
+          dlBtn.textContent = 'İndir';
         }, 1800);
       });
 
@@ -559,6 +815,59 @@ function initDolphinContentScript(): void {
 
     card.append(header, list);
     root.appendChild(card);
+    applyHostPosition();
+  }
+
+  // --- DOM Observers & Scroll/Resize Tracking ---
+  function scheduleDomScan(): void {
+    if (scanTimerId !== null) return;
+    scanTimerId = setTimeout(() => {
+      scanTimerId = null;
+      scanDomMediaElements();
+      scheduleReposition();
+    }, 250);
+  }
+
+  function startDomObservation(): void {
+    scanDomMediaElements();
+    scheduleReposition();
+
+    const target = document.body || document.documentElement;
+    if (target && typeof MutationObserver !== 'undefined') {
+      const observer = new MutationObserver(() => {
+        scheduleDomScan();
+      });
+      observer.observe(target, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['src', 'data-src', 'data-video-url', 'style', 'class'],
+      });
+    }
+
+    window.addEventListener('scroll', scheduleReposition, { capture: true, passive: true });
+    window.addEventListener('resize', scheduleReposition, { passive: true });
+    document.addEventListener('fullscreenchange', scheduleReposition, { passive: true });
+
+    setInterval(() => {
+      scanDomMediaElements();
+      if (detectedMedia.length > 0 || !isTopFrame) {
+        scheduleReposition();
+      }
+    }, 2000);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener(
+      'DOMContentLoaded',
+      () => {
+        window.postMessage({ __ddm_flush: true }, '*');
+        startDomObservation();
+      },
+      { once: true }
+    );
+  } else {
+    startDomObservation();
   }
 
   // --- Runtime Messages & Storage Sync ---
@@ -568,6 +877,9 @@ function initDolphinContentScript(): void {
 
     if (message.type === 'media_updated') {
       detectedMedia = message.media ?? [];
+      if (message.hasSubframeVideo !== undefined) {
+        hasSubframeVideo = message.hasSubframeVideo;
+      }
       renderPanel();
       return false;
     }
@@ -599,7 +911,11 @@ function initDolphinContentScript(): void {
   }
 
   // Initial state hydration
-  void sendMessageSafe<{ settings?: ExtensionSettings; media?: DetectedMedia[] }>({
+  void sendMessageSafe<{
+    settings?: ExtensionSettings;
+    media?: DetectedMedia[];
+    hasSubframeVideo?: boolean;
+  }>({
     type: 'get_content_init',
   }).then((initData) => {
     if (initData?.settings) {
@@ -607,6 +923,9 @@ function initDolphinContentScript(): void {
     }
     if (Array.isArray(initData?.media)) {
       detectedMedia = initData.media;
+    }
+    if (initData?.hasSubframeVideo !== undefined) {
+      hasSubframeVideo = initData.hasSubframeVideo;
     }
     renderPanel();
   });

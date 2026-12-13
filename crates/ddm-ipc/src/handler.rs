@@ -10,7 +10,10 @@ use ddm_core::engine::DownloadEngine;
 use ddm_core::{DownloadEvent, DownloadStatus};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
+
+type DialogHook = Arc<dyn Fn(BrowserDownloadPayload) -> IpcResult<()> + Send + Sync>;
 
 /// Application handler implemented by the DDM desktop daemon or test doubles.
 #[async_trait]
@@ -22,6 +25,19 @@ pub trait IpcHandler: Send + Sync {
 
     /// Registers and starts a single browser download, returning its task UUID.
     async fn handle_add_download(&self, payload: BrowserDownloadPayload) -> IpcResult<Uuid>;
+
+    /// Dispatches a single browser download and returns the full [`IpcResponse`].
+    ///
+    /// By default this calls [`IpcHandler::handle_add_download`] and wraps the UUID in
+    /// [`IpcResponse::DownloadAdded`]. Handlers with a UI dialog notifier override this
+    /// to return `"dialog-pending"` without starting the download immediately.
+    async fn handle_add_download_request(
+        &self,
+        payload: BrowserDownloadPayload,
+    ) -> IpcResult<IpcResponse> {
+        let task_id = self.handle_add_download(payload).await?;
+        Ok(IpcResponse::download_added(task_id))
+    }
 
     /// Registers and starts a batch of browser downloads, returning created task UUIDs.
     async fn handle_add_batch(&self, payload: BrowserBatchPayload) -> IpcResult<Vec<Uuid>>;
@@ -49,8 +65,7 @@ pub(crate) async fn dispatch_inner(
         }
         IpcRequest::AddDownload { payload } => {
             validate_download_payload(&payload)?;
-            let task_id = handler.handle_add_download(payload).await?;
-            Ok(IpcResponse::download_added(task_id))
+            handler.handle_add_download_request(payload).await
         }
         IpcRequest::AddBatch { payload } => {
             validate_batch_payload(&payload)?;
@@ -89,6 +104,7 @@ pub(crate) fn validate_batch_payload(payload: &BrowserBatchPayload) -> IpcResult
 pub struct EngineIpcHandler {
     engine: DownloadEngine,
     speeds: Arc<Mutex<HashMap<Uuid, u64>>>,
+    dialog_notifier: Option<DialogHook>,
 }
 
 impl EngineIpcHandler {
@@ -135,7 +151,35 @@ impl EngineIpcHandler {
                 }
             });
         }
-        Self { engine, speeds }
+        Self {
+            engine,
+            speeds,
+            dialog_notifier: None,
+        }
+    }
+
+    /// Registers a Desktop UI channel that receives intercepted browser downloads
+    /// so the app can show the "Download File Info" dialog before starting.
+    pub fn with_dialog_notifier(mut self, tx: UnboundedSender<BrowserDownloadPayload>) -> Self {
+        self.dialog_notifier = Some(Arc::new(move |payload| {
+            tx.send(payload).map_err(|_| {
+                IpcError::Handler("desktop dialog notifier channel disconnected".into())
+            })
+        }));
+        self
+    }
+
+    /// Registers a synchronous callback invoked when a browser download requests the
+    /// "Download File Info" dialog (`show_dialog != Some(false)`).
+    pub fn with_dialog_callback(
+        mut self,
+        cb: Arc<dyn Fn(BrowserDownloadPayload) + Send + Sync>,
+    ) -> Self {
+        self.dialog_notifier = Some(Arc::new(move |payload| {
+            cb(payload);
+            Ok(())
+        }));
+        self
     }
 }
 
@@ -149,6 +193,23 @@ impl IpcHandler for EngineIpcHandler {
             .await
             .map_err(|e| IpcError::Handler(e.to_string()))?;
         Ok(task.id)
+    }
+
+    async fn handle_add_download_request(
+        &self,
+        payload: BrowserDownloadPayload,
+    ) -> IpcResult<IpcResponse> {
+        if payload.show_dialog != Some(false) {
+            if let Some(notifier) = &self.dialog_notifier {
+                notifier(payload)?;
+                return Ok(IpcResponse::DownloadAdded {
+                    ok: true,
+                    task_id: "dialog-pending".to_string(),
+                });
+            }
+        }
+        let task_id = self.handle_add_download(payload).await?;
+        Ok(IpcResponse::download_added(task_id))
     }
 
     async fn handle_add_batch(&self, payload: BrowserBatchPayload) -> IpcResult<Vec<Uuid>> {

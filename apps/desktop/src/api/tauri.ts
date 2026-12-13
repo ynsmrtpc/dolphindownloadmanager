@@ -1,9 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AppInfoDto,
   AppSettings,
   BatchPreviewDto,
+  BrowserDownloadPayload,
   Category,
   ChecksumAlgo,
   ClipboardUrlPayload,
@@ -45,6 +47,8 @@ class MockBackend {
   private grabItemListeners = new Set<MockListener<GrabberItemPayload>>();
   private grabDoneListeners = new Set<MockListener<GrabberDonePayload>>();
   private clipboardListeners = new Set<MockListener<ClipboardUrlPayload>>();
+  private incomingListeners = new Set<MockListener<BrowserDownloadPayload>>();
+  private pendingBrowserDownloads = new Map<string, BrowserDownloadPayload>();
   private tickerId: number | null = null;
 
   constructor() {
@@ -487,6 +491,33 @@ class MockBackend {
     return () => this.clipboardListeners.delete(cb);
   }
 
+  onIncomingDownload(cb: MockListener<BrowserDownloadPayload>): UnlistenFn {
+    this.incomingListeners.add(cb);
+    return () => this.incomingListeners.delete(cb);
+  }
+
+  async takePendingBrowserDownload(token: string): Promise<BrowserDownloadPayload | null> {
+    const trimmed = token.trim();
+    if (!trimmed || trimmed === "missing") return null;
+    const stored = this.pendingBrowserDownloads.get(trimmed);
+    if (stored) {
+      this.pendingBrowserDownloads.delete(trimmed);
+      return { ...stored };
+    }
+    return {
+      url: "https://cdn.dolphin-media.example/streams/sample-1080p.mp4",
+      filename: "sample-1080p.mp4",
+      referer: "https://dolphin-media.example/watch",
+      user_agent: "Mozilla/5.0",
+      cookies: null,
+      headers: {},
+      media_type: "mp4",
+      quality: "1080p",
+      show_dialog: true,
+      page_title: "Sample 1080p Video",
+    };
+  }
+
   async listDownloads(): Promise<DownloadTask[]> {
     return this.tasks.map((t) => ({ ...t }));
   }
@@ -918,10 +949,34 @@ class MockBackend {
 }
 
 const mock = new MockBackend();
+const pendingBrowserDownloadPromises = new Map<
+  string,
+  Promise<BrowserDownloadPayload | null>
+>();
 
 // ============================================================================
 // Public Typed API Wrapper
 // ============================================================================
+
+export async function setCurrentWindowTitle(title: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    if (typeof document !== "undefined") {
+      document.title = title;
+    }
+    return;
+  }
+  await getCurrentWindow().setTitle(title);
+}
+
+export async function closeCurrentWindow(): Promise<void> {
+  if (!isTauriRuntime()) {
+    if (typeof window !== "undefined") {
+      window.close();
+    }
+    return;
+  }
+  await getCurrentWindow().close();
+}
 
 export const ddmApi = {
   async listDownloads(): Promise<DownloadTask[]> {
@@ -1169,6 +1224,27 @@ export const ddmApi = {
     return invoke<AppInfoDto>("get_app_info");
   },
 
+  async takePendingBrowserDownload(
+    token: string,
+  ): Promise<BrowserDownloadPayload | null> {
+    if (!isTauriRuntime()) return mock.takePendingBrowserDownload(token);
+    const trimmed = token.trim();
+    if (!trimmed) return null;
+    const existing = pendingBrowserDownloadPromises.get(trimmed);
+    if (existing) return existing;
+    const promise = invoke<BrowserDownloadPayload | null>(
+      "take_pending_browser_download",
+      { token: trimmed },
+    );
+    pendingBrowserDownloadPromises.set(trimmed, promise);
+    return promise;
+  },
+
+  async openDownloadWindow(taskId: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke<void>("open_download_window", { taskId });
+  },
+
   async listenDownloadEvents(
     handler: (event: DownloadEvent) => void,
   ): Promise<UnlistenFn> {
@@ -1195,5 +1271,14 @@ export const ddmApi = {
   ): Promise<UnlistenFn> {
     if (!isTauriRuntime()) return mock.onClipboardUrl(handler);
     return listen<ClipboardUrlPayload>("ddm://clipboard-url", (e) => handler(e.payload));
+  },
+
+  async listenIncomingDownload(
+    handler: (payload: BrowserDownloadPayload) => void,
+  ): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return mock.onIncomingDownload(handler);
+    return listen<BrowserDownloadPayload>("ddm://incoming-download", (e) =>
+      handler(e.payload),
+    );
   },
 };
