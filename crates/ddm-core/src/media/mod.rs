@@ -317,6 +317,222 @@ pub async fn remux_file(
     Ok(output_path.to_path_buf())
 }
 
+/// Prepared local subtitle file ready for FFmpeg soft-embedding into an MP4 container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleFile {
+    pub path: PathBuf,
+    pub language: Option<String>,
+    pub title: Option<String>,
+}
+
+/// Maps common ISO-639-1 codes, BCP-47 tags (e.g. `tr-TR`, `en_US`), or language names to ISO-639-2 codes.
+pub fn iso639_2_language_code(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let primary = trimmed
+        .split(['-', '_'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim()
+        .to_ascii_lowercase();
+
+    let mapped = match primary.as_str() {
+        "tr" | "tur" | "turkish" | "türkçe" | "turkce" => Some("tur"),
+        "en" | "eng" | "english" | "ingilizce" => Some("eng"),
+        "de" | "deu" | "ger" | "german" | "deutsch" => Some("deu"),
+        "fr" | "fra" | "fre" | "french" | "français" | "francais" => Some("fra"),
+        "es" | "spa" | "spanish" | "español" | "espanol" => Some("spa"),
+        "it" | "ita" | "italian" | "italiano" => Some("ita"),
+        "pt" | "por" | "portuguese" | "português" | "portugues" => Some("por"),
+        "ru" | "rus" | "russian" => Some("rus"),
+        "ar" | "ara" | "arabic" => Some("ara"),
+        "ja" | "jpn" | "japanese" => Some("jpn"),
+        "ko" | "kor" | "korean" => Some("kor"),
+        "zh" | "zho" | "chi" | "chinese" => Some("zho"),
+        "nl" | "nld" | "dut" | "dutch" => Some("nld"),
+        "pl" | "pol" | "polish" => Some("pol"),
+        "uk" | "ukr" | "ukrainian" => Some("ukr"),
+        "sv" | "swe" | "swedish" => Some("swe"),
+        "no" | "nor" | "nb" | "nn" | "norwegian" => Some("nor"),
+        "da" | "dan" | "danish" => Some("dan"),
+        "fi" | "fin" | "finnish" => Some("fin"),
+        "el" | "ell" | "gre" | "greek" => Some("ell"),
+        "he" | "heb" | "iw" | "hebrew" => Some("heb"),
+        "hi" | "hin" | "hindi" => Some("hin"),
+        "id" | "ind" | "indonesian" => Some("ind"),
+        "ms" | "msa" | "may" | "malay" => Some("msa"),
+        "th" | "tha" | "thai" => Some("tha"),
+        "vi" | "vie" | "vietnamese" => Some("vie"),
+        "cs" | "ces" | "cze" | "czech" => Some("ces"),
+        "ro" | "ron" | "rum" | "romanian" => Some("ron"),
+        "hu" | "hun" | "hungarian" => Some("hun"),
+        "bg" | "bul" | "bulgarian" => Some("bul"),
+        "hr" | "hrv" | "croatian" => Some("hrv"),
+        "sr" | "srp" | "serbian" => Some("srp"),
+        "sk" | "slk" | "slo" | "slovak" => Some("slk"),
+        "sl" | "slv" | "slovenian" => Some("slv"),
+        "az" | "aze" | "azerbaijani" => Some("aze"),
+        "fa" | "fas" | "per" | "persian" => Some("fas"),
+        "ka" | "kat" | "geo" | "georgian" => Some("kat"),
+        _ => None,
+    };
+    if let Some(code) = mapped {
+        return Some(code.to_string());
+    }
+    if primary.len() == 3 && primary.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Some(primary);
+    }
+    None
+}
+
+/// Losslessly embeds soft subtitles (`mov_text`) into `input_mp4` using `output_mp4` as staging,
+/// replacing `input_mp4` atomically only when FFmpeg succeeds and produces a non-empty file.
+pub async fn embed_subtitles_into_mp4(
+    input_mp4: &Path,
+    subtitles: &[SubtitleFile],
+    output_mp4: &Path,
+) -> DdmResult<()> {
+    embed_subtitles_into_mp4_with_ffmpeg(None, input_mp4, subtitles, output_mp4).await
+}
+
+/// Variant of [`embed_subtitles_into_mp4`] accepting an optional custom `ffmpeg_path`.
+pub async fn embed_subtitles_into_mp4_with_ffmpeg(
+    ffmpeg_path: Option<&Path>,
+    input_mp4: &Path,
+    subtitles: &[SubtitleFile],
+    output_mp4: &Path,
+) -> DdmResult<()> {
+    if subtitles.is_empty() {
+        return Ok(());
+    }
+
+    let ffmpeg = detect_ffmpeg(ffmpeg_path)?;
+    let input_meta = tokio::fs::metadata(input_mp4).await.map_err(|e| {
+        DdmError::MediaError(format!(
+            "cannot read input mp4 '{}' for subtitle embedding: {e}",
+            input_mp4.display()
+        ))
+    })?;
+    if input_meta.len() == 0 {
+        return Err(DdmError::MediaError(
+            "cannot embed subtitles into an empty mp4 file".to_string(),
+        ));
+    }
+
+    let staging_output = if output_mp4 == input_mp4 {
+        temp_sibling_path(input_mp4, "sub_embed.mp4")
+    } else {
+        output_mp4.to_path_buf()
+    };
+    ensure_parent_dir(&staging_output).await?;
+
+    let mut args = vec![
+        "-y".to_string(),
+        "-i".to_string(),
+        input_mp4.to_string_lossy().into_owned(),
+    ];
+    for sub in subtitles {
+        args.push("-i".to_string());
+        args.push(sub.path.to_string_lossy().into_owned());
+    }
+
+    args.extend([
+        "-map".to_string(),
+        "0:v?".to_string(),
+        "-map".to_string(),
+        "0:a?".to_string(),
+    ]);
+    for idx in 0..subtitles.len() {
+        args.push("-map".to_string());
+        args.push(format!("{}:0", idx + 1));
+    }
+
+    args.extend([
+        "-c:v".to_string(),
+        "copy".to_string(),
+        "-c:a".to_string(),
+        "copy".to_string(),
+        "-c:s".to_string(),
+        "mov_text".to_string(),
+    ]);
+
+    for (idx, sub) in subtitles.iter().enumerate() {
+        if let Some(lang) = sub.language.as_deref().and_then(iso639_2_language_code) {
+            args.push(format!("-metadata:s:s:{idx}"));
+            args.push(format!("language={lang}"));
+        }
+        let title = sub
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                sub.language
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(t) = title {
+            args.push(format!("-metadata:s:s:{idx}"));
+            args.push(format!("title={t}"));
+        }
+    }
+
+    args.extend([
+        "-movflags".to_string(),
+        "+faststart".to_string(),
+        "-f".to_string(),
+        "mp4".to_string(),
+        staging_output.to_string_lossy().into_owned(),
+    ]);
+
+    if let Err(err) = run_ffmpeg(&ffmpeg, &args).await {
+        let _ = tokio::fs::remove_file(&staging_output).await;
+        return Err(err);
+    }
+
+    let out_len = match tokio::fs::metadata(&staging_output).await {
+        Ok(m) => m.len(),
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&staging_output).await;
+            return Err(DdmError::MediaError(format!(
+                "ffmpeg subtitle embedding produced no output file: {err}"
+            )));
+        }
+    };
+    if out_len == 0 {
+        let _ = tokio::fs::remove_file(&staging_output).await;
+        return Err(DdmError::MediaError(
+            "ffmpeg subtitle embedding produced a 0-byte output file".to_string(),
+        ));
+    }
+
+    if let Err(err) = replace_file_atomically(&staging_output, input_mp4).await {
+        let _ = tokio::fs::remove_file(&staging_output).await;
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+async fn replace_file_atomically(source: &Path, target: &Path) -> DdmResult<()> {
+    match tokio::fs::rename(source, target).await {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let sibling_tmp = temp_sibling_path(target, "sub_swap.mp4");
+            tokio::fs::copy(source, &sibling_tmp).await?;
+            if let Err(err) = tokio::fs::rename(&sibling_tmp, target).await {
+                let _ = tokio::fs::remove_file(&sibling_tmp).await;
+                return Err(DdmError::Io(err));
+            }
+            let _ = tokio::fs::remove_file(source).await;
+            Ok(())
+        }
+    }
+}
+
 async fn run_ffmpeg(ffmpeg: &Path, args: &[String]) -> DdmResult<()> {
     let output = Command::new(ffmpeg)
         .args(args)

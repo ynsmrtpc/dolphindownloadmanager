@@ -1,4 +1,5 @@
 import { formatBytes, formatDuration, isHttpUrl } from '../shared/filters';
+import { classifySubtitleFormat } from '../shared/subtitles';
 import { cleanYouTubeTitle, extractYouTubeVideoId, isYouTubePageUrl } from '../shared/youtube';
 import {
   BypassKey,
@@ -7,6 +8,7 @@ import {
   ExtRuntimeMessage,
   ExtensionSettings,
   PageLinkItem,
+  SubtitleFormat,
 } from '../shared/types';
 
 declare global {
@@ -47,6 +49,7 @@ function initDolphinContentScript(): void {
 
   const reportedPageUrls = new Set<string>();
   const reportedManifestKeys = new Set<string>();
+  const reportedSubtitles = new Set<string>();
   let lastYouTubeKey = '';
   let lastYouTubeVideoId: string | null = null;
   let ytSyncTimer: ReturnType<typeof setTimeout> | null = null;
@@ -125,6 +128,34 @@ function initDolphinContentScript(): void {
     });
   }
 
+  function reportDetectedSubtitle(data: {
+    url: string;
+    label?: string;
+    language?: string;
+    format?: SubtitleFormat;
+    content?: string;
+  }): void {
+    const hasContent = Boolean(data.content && data.content.length > 0);
+    if (!data.url || (!isHttpUrl(data.url) && !(data.url.startsWith('blob:') && hasContent))) {
+      return;
+    }
+    const dedupKey = `${data.url}|${data.label ?? ''}|${data.language ?? ''}|${data.format ?? ''}|${data.content?.length ?? 0}`;
+    if (reportedSubtitles.has(dedupKey)) return;
+    if (reportedSubtitles.size > 300) {
+      reportedSubtitles.clear();
+    }
+    reportedSubtitles.add(dedupKey);
+
+    void sendMessageSafe({
+      type: 'subtitle_detected',
+      url: data.url,
+      label: data.label,
+      language: data.language,
+      format: data.format,
+      content: data.content,
+    });
+  }
+
   function getYouTubeRawTitle(): string {
     const docTitle = document.title?.trim() ?? '';
     if (docTitle && !/^(?:\(\d+\)\s*)?youtube(?:\s+music)?$/i.test(docTitle)) {
@@ -170,6 +201,7 @@ function initDolphinContentScript(): void {
     const payload = event.data as {
       __ddm_media?: boolean;
       __ddm_hls_manifest?: boolean;
+      __ddm_subtitle_detected?: boolean;
       __ddm_yt_nav?: boolean;
       url?: string;
       text?: string;
@@ -178,6 +210,10 @@ function initDolphinContentScript(): void {
       contentLength?: number;
       contentRange?: string;
       source?: string;
+      content?: string;
+      format?: SubtitleFormat;
+      label?: string;
+      language?: string;
     };
     if (payload.__ddm_yt_nav === true) {
       syncYouTubePageState();
@@ -189,6 +225,15 @@ function initDolphinContentScript(): void {
         contentLength: payload.contentLength,
         contentRange: payload.contentRange,
         source: payload.source,
+      });
+    }
+    if (payload.__ddm_subtitle_detected === true && typeof payload.url === 'string') {
+      reportDetectedSubtitle({
+        url: payload.url,
+        label: typeof payload.label === 'string' ? payload.label : undefined,
+        language: typeof payload.language === 'string' ? payload.language : undefined,
+        format: payload.format,
+        content: typeof payload.content === 'string' ? payload.content : undefined,
       });
     }
     if (
@@ -333,6 +378,33 @@ function initDolphinContentScript(): void {
         } catch {
           // Ignore malformed src
         }
+      }
+    });
+
+    const tracks = document.querySelectorAll<HTMLTrackElement>(
+      'video track[kind="subtitles"], video track[kind="captions"], video track[src]'
+    );
+    tracks.forEach((track) => {
+      const kind = (track.getAttribute('kind') || track.kind || '').trim().toLowerCase();
+      if (kind && kind !== 'subtitles' && kind !== 'captions') {
+        return;
+      }
+      const rawSrc = track.src || track.getAttribute('src') || '';
+      if (!rawSrc) return;
+      try {
+        const resolved = new URL(rawSrc, document.baseURI).toString();
+        if (!isHttpUrl(resolved)) return;
+        const label = (track.label || track.getAttribute('label') || '').trim() || undefined;
+        const language = (track.srclang || track.getAttribute('srclang') || '').trim() || undefined;
+        const format = classifySubtitleFormat(resolved);
+        reportDetectedSubtitle({
+          url: resolved,
+          label,
+          language,
+          format,
+        });
+      } catch {
+        // Ignore malformed track src
       }
     });
   }
@@ -662,6 +734,19 @@ function initDolphinContentScript(): void {
       text-overflow: ellipsis;
     }
 
+    .ddm-sub-pill {
+      display: inline-block;
+      padding: 2px 6px;
+      border-radius: 5px;
+      font-size: 10px;
+      font-weight: 600;
+      background: rgba(245, 158, 11, 0.2);
+      color: #fcd34d;
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+
     .ddm-filename {
       font-size: 12px;
       font-weight: 500;
@@ -880,6 +965,17 @@ function initDolphinContentScript(): void {
         top.append(audioPill);
       }
 
+      if (item.subtitles && item.subtitles.length > 0) {
+        const subPill = document.createElement('span');
+        subPill.className = 'ddm-sub-pill';
+        subPill.textContent = `CC · Altyazı (${item.subtitles.length})`;
+        const subDetails = item.subtitles
+          .map((s) => s.label || s.language || s.format?.toUpperCase() || 'Altyazı')
+          .join(', ');
+        subPill.title = `Yakalanan altyazılar (${item.subtitles.length}): ${subDetails}`;
+        top.append(subPill);
+      }
+
       const name = document.createElement('span');
       name.className = 'ddm-filename';
       name.textContent = item.displayLabel || item.filename;
@@ -982,7 +1078,7 @@ function initDolphinContentScript(): void {
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ['src', 'data-src', 'data-video-url', 'style', 'class'],
+        attributeFilter: ['src', 'data-src', 'data-video-url', 'kind', 'label', 'srclang', 'style', 'class'],
       });
     }
 

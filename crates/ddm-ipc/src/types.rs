@@ -1,6 +1,6 @@
 //! Shared IPC and Native Messaging protocol message types.
 
-use ddm_core::{NewDownloadRequest, Protocol};
+use ddm_core::{NewDownloadRequest, Protocol, SubtitleTrack};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -60,6 +60,8 @@ pub struct BrowserDownloadPayload {
     pub playlist_text: Option<String>,
     #[serde(default)]
     pub audio_playlist_text: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub subtitles: Vec<SubtitleTrack>,
 }
 
 impl BrowserDownloadPayload {
@@ -79,6 +81,7 @@ impl BrowserDownloadPayload {
             page_title: None,
             playlist_text: None,
             audio_playlist_text: None,
+            subtitles: Vec::new(),
         }
     }
 
@@ -105,6 +108,15 @@ impl BrowserDownloadPayload {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(ToString::to_string);
+        req.subtitles = self
+            .subtitles
+            .iter()
+            .filter(|s| {
+                !s.url.trim().is_empty()
+                    || s.content.as_deref().is_some_and(|c| !c.trim().is_empty())
+            })
+            .cloned()
+            .collect();
         let raw_filename = self
             .filename
             .as_deref()

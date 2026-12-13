@@ -351,6 +351,20 @@ impl Default for AppSettings {
     }
 }
 
+/// Subtitle track metadata captured from a page or playlist and attached to a download.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtitleTrack {
+    pub url: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+}
+
 /// Request payload to create and optionally enqueue/start a new download.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewDownloadRequest {
@@ -363,6 +377,8 @@ pub struct NewDownloadRequest {
     pub playlist_text: Option<String>,
     #[serde(default)]
     pub audio_playlist_text: Option<String>,
+    #[serde(default)]
+    pub subtitles: Vec<SubtitleTrack>,
     pub filename: Option<String>,
     pub destination_dir: Option<PathBuf>,
     pub category_id: Option<String>,
@@ -391,6 +407,7 @@ impl NewDownloadRequest {
             audio_url: None,
             playlist_text: None,
             audio_playlist_text: None,
+            subtitles: Vec::new(),
             filename: None,
             destination_dir: None,
             category_id: None,

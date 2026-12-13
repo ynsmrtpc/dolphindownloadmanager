@@ -1799,3 +1799,327 @@ async fn n_hls_cached_extm3u_fallback_when_playlist_returns_404_remuxes_to_mp4()
     server_handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn process_task_subtitles_saves_sidecars_merges_hls_vtt_and_embeds_into_mp4() {
+    use chrono::Utc;
+    use ddm_core::engine::{merge_webvtt_segments, process_task_subtitles};
+    use ddm_core::media::find_ffmpeg;
+    use ddm_core::models::{DownloadTask, PostAction, SubtitleTrack};
+    use tokio_util::sync::CancellationToken;
+
+    let dir = temp_test_dir("subtitles_proc");
+    let video_path = dir.join("Movie (1080p).mp4");
+
+    let has_ffmpeg = find_ffmpeg(None).is_some();
+    if let Some(ffmpeg) = find_ffmpeg(None) {
+        let out = tokio::process::Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=160x120:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=44100:cl=mono",
+                "-t",
+                "1",
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "aac",
+                video_path.to_str().unwrap(),
+            ])
+            .output()
+            .await
+            .expect("generate synthetic mp4");
+        assert!(out.status.success());
+    } else {
+        std::fs::write(&video_path, b"FAKE_MP4_BYTES").unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = match stream.read(&mut buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let raw_path = req_str
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+                let origin = req_str
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("origin:"))
+                    .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()))
+                    .unwrap_or_default();
+                let referer = req_str
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("referer:"))
+                    .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()))
+                    .unwrap_or_default();
+                let cookie = req_str
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+                    .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()))
+                    .unwrap_or_default();
+
+                if origin != "https://player.example"
+                    || referer != "https://player.example/embed/7"
+                    || cookie != "sid=sub123"
+                {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+
+                let (ct, body): (&str, &[u8]) = match raw_path {
+                    "/subs/en.srt" => (
+                        "application/x-subrip",
+                        b"1\n00:00:00,000 --> 00:00:00,800\nHello from SRT\n",
+                    ),
+                    "/subs/de.m3u8" => (
+                        "application/vnd.apple.mpegurl",
+                        b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.vtt\n#EXTINF:4.0,\nseg1.vtt\n#EXT-X-ENDLIST\n",
+                    ),
+                    "/subs/seg0.vtt" => (
+                        "text/vtt",
+                        b"WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n00:00:00.000 --> 00:00:00.400\nHallo eins\n",
+                    ),
+                    "/subs/seg1.vtt" => (
+                        "text/vtt",
+                        b"WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n00:00:00.450 --> 00:00:00.900\nHallo zwei\n",
+                    ),
+                    _ => {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+            });
+        }
+    });
+
+    let base_url = format!("http://{addr}");
+    let mut task = DownloadTask {
+        id: Uuid::new_v4(),
+        url: format!("{base_url}/video.mp4"),
+        audio_url: None,
+        final_url: None,
+        filename: "Movie (1080p).mp4".to_string(),
+        destination_dir: dir.clone(),
+        protocol: Protocol::Http,
+        status: DownloadStatus::Downloading,
+        total_bytes: None,
+        downloaded_bytes: 0,
+        resumable: false,
+        max_segments: 1,
+        etag: None,
+        last_modified: None,
+        mime_type: None,
+        category_id: None,
+        queue_id: None,
+        speed_limit_bps: None,
+        headers: HashMap::new(),
+        cookies: Some("sid=sub123".to_string()),
+        referer: Some("https://player.example/embed/7".to_string()),
+        user_agent: Some("DDMTestAgent/1.0".to_string()),
+        auth: None,
+        proxy: None,
+        expected_checksum: None,
+        checksum_algo: None,
+        post_action: PostAction::None,
+        error_message: None,
+        retry_count: 0,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        completed_at: None,
+    };
+    task.headers
+        .insert("X-DDM-Quality".to_string(), "1080p".to_string());
+
+    let subtitles = vec![
+        SubtitleTrack {
+            url: format!("{base_url}/subs/tr-cached.vtt"),
+            label: Some("Türkçe".to_string()),
+            language: Some("tr".to_string()),
+            format: Some("vtt".to_string()),
+            content: Some("WEBVTT\n\n00:00:00.000 --> 00:00:00.800\nMerhaba\n".to_string()),
+        },
+        SubtitleTrack {
+            url: format!("{base_url}/subs/en.srt"),
+            label: Some("English".to_string()),
+            language: Some("en".to_string()),
+            format: Some("srt".to_string()),
+            content: None,
+        },
+        SubtitleTrack {
+            url: format!("{base_url}/subs/de.m3u8"),
+            label: Some("Deutsch".to_string()),
+            language: Some("de".to_string()),
+            format: Some("hls".to_string()),
+            content: None,
+        },
+        SubtitleTrack {
+            url: format!("{base_url}/subs/missing-404.vtt"),
+            label: Some("Broken".to_string()),
+            language: Some("fr".to_string()),
+            format: Some("vtt".to_string()),
+            content: None,
+        },
+    ];
+
+    process_task_subtitles(&task, &video_path, &subtitles, &CancellationToken::new()).await;
+
+    let tr_sidecar = dir.join("Movie (1080p).tr.vtt");
+    let en_sidecar = dir.join("Movie (1080p).en.srt");
+    let de_sidecar = dir.join("Movie (1080p).de.vtt");
+    assert!(tr_sidecar.exists(), "cached VTT sidecar should exist");
+    assert!(en_sidecar.exists(), "fetched SRT sidecar should exist");
+    assert!(de_sidecar.exists(), "merged HLS VTT sidecar should exist");
+    assert!(!dir.join("Movie (1080p).fr.vtt").exists());
+
+    let de_text = std::fs::read_to_string(&de_sidecar).unwrap();
+    assert!(de_text.starts_with("WEBVTT\n\n"));
+    assert_eq!(de_text.matches("WEBVTT").count(), 1);
+    assert!(de_text.contains("Hallo eins"));
+    assert!(de_text.contains("Hallo zwei"));
+    assert!(!de_text.contains("X-TIMESTAMP-MAP"));
+
+    let merged = merge_webvtt_segments(&[
+        "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nSame\n".to_string(),
+        "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nSame\n".to_string(),
+    ]);
+    assert_eq!(merged.matches("Same").count(), 1);
+
+    if has_ffmpeg {
+        let ffmpeg = find_ffmpeg(None).unwrap();
+        let inspect = tokio::process::Command::new(&ffmpeg)
+            .args(["-i", video_path.to_str().unwrap()])
+            .output()
+            .await
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&inspect.stderr);
+        assert!(
+            stderr.contains("Subtitle: mov_text"),
+            "expected mov_text embedded into MP4, got:\n{stderr}"
+        );
+        assert!(stderr.contains("(tur)"));
+        assert!(stderr.contains("(eng)"));
+        assert!(stderr.contains("(deu)"));
+    }
+
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn engine_http_download_processes_attached_subtitles_without_failing_on_bad_url() {
+    use ddm_core::models::SubtitleTrack;
+
+    let db = Arc::new(Database::in_memory().unwrap());
+    let dir = temp_test_dir("engine_http_subs");
+    let body = b"MP4_MOCK_DATA_FOR_HTTP_SUBTITLE_TEST";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = match stream.read(&mut buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let method = req_str
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("GET");
+                let path = req_str
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+                if path == "/movie.mp4" {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    if method != "HEAD" {
+                        let _ = stream.write_all(body).await;
+                    }
+                } else {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            });
+        }
+    });
+
+    let base_url = format!("http://{addr}");
+    let engine = DownloadEngine::new(Arc::clone(&db));
+    let mut rx = engine.subscribe();
+
+    let mut req = NewDownloadRequest::new(format!("{base_url}/movie.mp4"));
+    req.filename = Some("Clip.mp4".to_string());
+    req.destination_dir = Some(dir.clone());
+    req.subtitles = vec![
+        SubtitleTrack {
+            url: format!("{base_url}/sub.vtt"),
+            label: Some("Turkish".to_string()),
+            language: Some("tr".to_string()),
+            format: Some("vtt".to_string()),
+            content: Some("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nTest\n".to_string()),
+        },
+        SubtitleTrack {
+            url: format!("{base_url}/nonexistent.vtt"),
+            label: None,
+            language: Some("en".to_string()),
+            format: Some("vtt".to_string()),
+            content: None,
+        },
+    ];
+
+    let task = engine.add_download(req).await.unwrap();
+    let output_path = match wait_for_terminal_event(&mut rx, task.id, 10).await {
+        DownloadEvent::TaskCompleted { output_path, .. } => output_path,
+        other => panic!("expected TaskCompleted, got {other:?}"),
+    };
+
+    assert_eq!(output_path, dir.join("Clip.mp4"));
+    assert!(output_path.exists());
+    assert!(dir.join("Clip.tr.vtt").exists());
+    assert!(!dir.join("Clip.en.vtt").exists());
+
+    engine.shutdown().await;
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

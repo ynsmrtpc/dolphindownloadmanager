@@ -362,6 +362,8 @@ export const tr = {
     audioAttachedNote: "Ayrı ses akışı tespit edildi — indirme sırasında video ile otomatik birleştirilecek",
     audioBadgeHls: "HLS + Ses",
     audioBadgeVideo: "Video + Ses",
+    subtitleBadge: "CC · Altyazı ({count})",
+    includeSubtitles: "Altyazıları videoyla birlikte indir ve MP4 içine göm",
     ytdlpReady: "yt-dlp + FFmpeg ile yüksek kalitede indirilecek",
     startDownload: "İndirmeyi Başlat",
     downloadLater: "Sonra İndir",

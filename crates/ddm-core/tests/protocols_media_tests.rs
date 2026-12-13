@@ -2,8 +2,8 @@
 
 use ddm_core::error::DdmError;
 use ddm_core::media::{
-    concat_hls_segments, detect_ffmpeg, extract_audio, ffmpeg_version, find_ffmpeg,
-    mux_video_audio, AudioFormat,
+    concat_hls_segments, detect_ffmpeg, embed_subtitles_into_mp4, extract_audio, ffmpeg_version,
+    find_ffmpeg, mux_video_audio, AudioFormat, SubtitleFile,
 };
 use ddm_core::models::{AuthConfig, Protocol};
 use ddm_core::protocols::dash::{
@@ -942,5 +942,105 @@ async fn hls_cached_playlist_fallback_when_playlist_returns_404() {
     assert_eq!(std::fs::read(&audio_res.segment_paths[0]).unwrap(), b"AUDIO_0");
 
     server.abort();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn embed_subtitles_into_mp4_embeds_webvtt_and_srt_as_mov_text() {
+    let Some(ffmpeg) = find_ffmpeg(None) else {
+        eprintln!("skipping ffmpeg subtitle embed test: ffmpeg not installed");
+        return;
+    };
+
+    let temp_dir = temp_test_dir("ffmpeg_subtitles");
+    let mp4_path = temp_dir.join("sample.mp4");
+    let staging_path = temp_dir.join("sample.subtmp.mp4");
+
+    let gen = tokio::process::Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=160x120:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            mp4_path.to_str().unwrap(),
+        ])
+        .output()
+        .await
+        .expect("generate synthetic mp4");
+    assert!(gen.status.success(), "ffmpeg synthetic mp4 failed");
+    let original_bytes = std::fs::read(&mp4_path).unwrap();
+
+    let vtt_path = temp_dir.join("sample.tr.vtt");
+    std::fs::write(
+        &vtt_path,
+        "WEBVTT\n\n00:00:00.000 --> 00:00:00.900\nMerhaba dünya\n",
+    )
+    .unwrap();
+
+    let srt_path = temp_dir.join("sample.en.srt");
+    std::fs::write(
+        &srt_path,
+        "1\n00:00:00,000 --> 00:00:00,900\nHello world\n",
+    )
+    .unwrap();
+
+    let subs = vec![
+        SubtitleFile {
+            path: vtt_path.clone(),
+            language: Some("tr".to_string()),
+            title: Some("Türkçe".to_string()),
+        },
+        SubtitleFile {
+            path: srt_path.clone(),
+            language: Some("en-US".to_string()),
+            title: Some("English".to_string()),
+        },
+    ];
+
+    embed_subtitles_into_mp4(&mp4_path, &subs, &staging_path)
+        .await
+        .expect("embed_subtitles_into_mp4 should succeed");
+    assert!(mp4_path.exists());
+    assert!(!staging_path.exists(), "staging file should be atomically moved");
+    let embedded_bytes = std::fs::read(&mp4_path).unwrap();
+    assert!(!embedded_bytes.is_empty());
+
+    // Inspect muxed MP4 streams with ffmpeg -i
+    let inspect = tokio::process::Command::new(&ffmpeg)
+        .args(["-i", mp4_path.to_str().unwrap()])
+        .output()
+        .await
+        .expect("inspect embedded mp4");
+    let stderr = String::from_utf8_lossy(&inspect.stderr);
+    assert!(
+        stderr.contains("Subtitle: mov_text"),
+        "expected mov_text subtitle stream in ffmpeg output, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("(tur)") && stderr.contains("(eng)"),
+        "expected ISO-639-2 tur & eng language tags in ffmpeg output, got:\n{stderr}"
+    );
+
+    // Failure case: invalid/missing subtitle must leave original MP4 untouched
+    let bad_subs = vec![SubtitleFile {
+        path: temp_dir.join("does_not_exist.vtt"),
+        language: Some("tr".to_string()),
+        title: None,
+    }];
+    let err = embed_subtitles_into_mp4(&mp4_path, &bad_subs, &staging_path).await;
+    assert!(err.is_err());
+    assert!(!staging_path.exists());
+    assert_eq!(std::fs::read(&mp4_path).unwrap(), embedded_bytes);
+    assert_ne!(original_bytes.len(), 0);
+
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

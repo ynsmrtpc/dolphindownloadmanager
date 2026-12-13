@@ -364,6 +364,8 @@ export const en: TranslationDict = {
     audioAttachedNote: "Separate audio stream detected — will be muxed with video automatically",
     audioBadgeHls: "HLS + Audio",
     audioBadgeVideo: "Video + Audio",
+    subtitleBadge: "CC · Subtitles ({count})",
+    includeSubtitles: "Download & embed subtitles into MP4",
     ytdlpReady: "Will download in full quality via yt-dlp + FFmpeg",
     startDownload: "Start Download",
     downloadLater: "Download Later",

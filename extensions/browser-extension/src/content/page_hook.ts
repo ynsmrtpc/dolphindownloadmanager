@@ -1,3 +1,11 @@
+import {
+  classifySubtitleFormat,
+  isSubtitleRequest,
+  isWebVttText,
+  MAX_SUBTITLE_BYTES,
+} from '../shared/subtitles';
+import { SubtitleFormat } from '../shared/types';
+
 (() => {
   interface DdmPageMediaEvent {
     __ddm_media: true;
@@ -15,6 +23,15 @@
     pageTitle?: string;
   }
 
+  interface DdmSubtitleEvent {
+    __ddm_subtitle_detected: true;
+    url: string;
+    content?: string;
+    format?: SubtitleFormat;
+    label?: string;
+    language?: string;
+  }
+
   const win = window as Window & { __ddmPageHookInstalled?: boolean };
   if (win.__ddmPageHookInstalled) {
     return;
@@ -29,11 +46,15 @@
     // Ignore DOM access issues
   }
 
-  const pendingEvents: Array<DdmPageMediaEvent | DdmHlsManifestEvent> = [];
+  const pendingEvents: Array<DdmPageMediaEvent | DdmHlsManifestEvent | DdmSubtitleEvent> = [];
   const emittedUrls = new Set<string>();
   const emittedManifests = new Set<string>();
+  const emittedSubtitles = new Set<string>();
   const MAX_PENDING = 60;
   const MAX_PLAYLIST_INSPECT_BYTES = 512 * 1024;
+
+  const NON_TEXT_INSPECT_EXT_RE =
+    /\.(?:js|mjs|cjs|css|html?|json|xml|wasm|png|jpe?g|gif|webp|svg|ico|avif|woff2?|ttf|otf|eot|mp4|m4v|webm|mkv|mov|avi|flv|mp3|m4a|aac|ogg|opus|flac|ts|m4s|cmfv|cmfa|zip|rar|7z|pdf)(?:[?#]|$)/i;
 
   const MEDIA_URL_RE =
     /(?:\.(?:m3u8|mpd|mp4|m4v|webm|mkv|mov|flv|avi|mp3|m4a|aac|ogg|opus|flac)(?:[?#]|$)|\/videoplayback(?:[?#]|$)|googlevideo\.com\/videoplayback|manifest\(format=(?:m3u8|mpd)|[?&](?:format|type)=(?:m3u8|mpd|mp4|webm)|[?&]mime=(?:video|audio)|\/hls\/)/i;
@@ -163,6 +184,181 @@
     }
   }
 
+  function postSubtitle(event: DdmSubtitleEvent): void {
+    const contentLen = event.content ? event.content.length : 0;
+    const dedupKey = `${event.url}|${contentLen}`;
+    if (emittedSubtitles.has(dedupKey)) return;
+    if (emittedSubtitles.size > 200) {
+      emittedSubtitles.clear();
+    }
+    emittedSubtitles.add(dedupKey);
+
+    pendingEvents.push(event);
+    if (pendingEvents.length > MAX_PENDING) {
+      pendingEvents.shift();
+    }
+
+    try {
+      window.postMessage(event, '*');
+    } catch {
+      // Ignore postMessage failure
+    }
+  }
+
+  function shouldInspectTextResponse(
+    url: string,
+    contentType?: string | null,
+    contentLength?: number
+  ): boolean {
+    if (isSubtitleRequest(url, contentType)) {
+      return (
+        contentLength === undefined ||
+        !Number.isFinite(contentLength) ||
+        contentLength <= MAX_SUBTITLE_BYTES
+      );
+    }
+    if (shouldInspectPlaylistResponse(url, contentType, contentLength)) {
+      return true;
+    }
+    if (
+      contentLength !== undefined &&
+      Number.isFinite(contentLength) &&
+      contentLength > MAX_SUBTITLE_BYTES
+    ) {
+      return false;
+    }
+    const mime = (contentType ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+    if (
+      mime.startsWith('video/') ||
+      mime.startsWith('audio/') ||
+      mime.startsWith('image/') ||
+      mime.startsWith('font/') ||
+      mime === 'text/html' ||
+      mime === 'text/css' ||
+      mime === 'application/javascript' ||
+      mime === 'text/javascript' ||
+      mime === 'application/json' ||
+      mime === 'application/xml' ||
+      mime === 'text/xml' ||
+      mime === 'application/wasm' ||
+      mime === 'application/pdf' ||
+      mime === 'application/zip'
+    ) {
+      return false;
+    }
+    if (SEGMENT_URL_RE.test(url) || NON_TEXT_INSPECT_EXT_RE.test(url)) {
+      return false;
+    }
+    return !mime || PLAYLIST_INSPECT_MIME_RE.test(mime);
+  }
+
+  function handleInspectedText(
+    url: string,
+    text: string,
+    contentType?: string | null
+  ): void {
+    if (text.length <= MAX_PLAYLIST_INSPECT_BYTES && isExtM3uText(text)) {
+      postHlsManifest(url, text);
+      return;
+    }
+    if (
+      text.length <= MAX_SUBTITLE_BYTES &&
+      (isSubtitleRequest(url, contentType) || isWebVttText(text))
+    ) {
+      postSubtitle({
+        __ddm_subtitle_detected: true,
+        url,
+        content: text,
+        format: classifySubtitleFormat(url, contentType, text),
+      });
+    }
+  }
+
+  async function inspectFetchPlaylistResponse(
+    response: Response,
+    url: string,
+    contentType?: string | null
+  ): Promise<void> {
+    try {
+      if (response.type === 'opaque') return;
+      const isExplicitSub = isSubtitleRequest(url, contentType);
+      const cloned = response.clone();
+      const reader = cloned.body?.getReader?.();
+      if (!reader) {
+        const text = await cloned.text();
+        handleInspectedText(url, text, contentType);
+        return;
+      }
+
+      const decoder = new TextDecoder('utf-8');
+      let totalBytes = 0;
+      let text = '';
+      let verifiedKind: 'hls' | 'sub' | null = isExplicitSub ? 'sub' : null;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          const byteCap = verifiedKind === 'hls' ? MAX_PLAYLIST_INSPECT_BYTES : MAX_SUBTITLE_BYTES;
+          if (totalBytes > byteCap) {
+            void reader.cancel().catch(() => {});
+            return;
+          }
+          text += decoder.decode(value, { stream: true });
+          if (!verifiedKind) {
+            const trimmed = text.replace(/^\uFEFF/, '').trimStart();
+            if (trimmed.length >= 7) {
+              if (trimmed.startsWith('#EXTM3U')) {
+                verifiedKind = 'hls';
+                if (totalBytes > MAX_PLAYLIST_INSPECT_BYTES) {
+                  void reader.cancel().catch(() => {});
+                  return;
+                }
+              } else if (isWebVttText(trimmed)) {
+                verifiedKind = 'sub';
+              } else {
+                void reader.cancel().catch(() => {});
+                return;
+              }
+            }
+          }
+        }
+      }
+
+      text += decoder.decode();
+      handleInspectedText(url, text, contentType);
+    } catch {
+      // Ignore inspection errors
+    }
+  }
+
+  function inspectXhrPlaylistResponse(
+    xhr: XMLHttpRequest,
+    url: string,
+    contentType?: string | null
+  ): void {
+    try {
+      if (xhr.readyState !== 4) return;
+      if (xhr.responseType === '' || xhr.responseType === 'text') {
+        const text = xhr.responseText;
+        if (typeof text === 'string' && text.length <= MAX_SUBTITLE_BYTES) {
+          handleInspectedText(url, text, contentType);
+        }
+      } else if (
+        xhr.responseType === 'arraybuffer' &&
+        xhr.response instanceof ArrayBuffer &&
+        xhr.response.byteLength > 5 &&
+        xhr.response.byteLength <= MAX_SUBTITLE_BYTES
+      ) {
+        const text = new TextDecoder('utf-8').decode(xhr.response);
+        handleInspectedText(url, text, contentType);
+      }
+    } catch {
+      // Ignore XHR inspection errors
+    }
+  }
+
   function shouldInspectPlaylistResponse(
     url: string,
     contentType?: string | null,
@@ -199,84 +395,6 @@
     }
 
     return false;
-  }
-
-  async function inspectFetchPlaylistResponse(response: Response, url: string): Promise<void> {
-    try {
-      if (response.type === 'opaque') return;
-      const cloned = response.clone();
-      const reader = cloned.body?.getReader?.();
-      if (!reader) {
-        const text = await cloned.text();
-        if (text.length <= MAX_PLAYLIST_INSPECT_BYTES && isExtM3uText(text)) {
-          postHlsManifest(url, text);
-        }
-        return;
-      }
-
-      const decoder = new TextDecoder('utf-8');
-      let totalBytes = 0;
-      let text = '';
-      let verifiedHeader = false;
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          totalBytes += value.byteLength;
-          if (totalBytes > MAX_PLAYLIST_INSPECT_BYTES) {
-            void reader.cancel().catch(() => {});
-            return;
-          }
-          text += decoder.decode(value, { stream: true });
-          if (!verifiedHeader) {
-            const trimmed = text.replace(/^\uFEFF/, '').trimStart();
-            if (trimmed.length >= 7) {
-              if (!trimmed.startsWith('#EXTM3U')) {
-                void reader.cancel().catch(() => {});
-                return;
-              }
-              verifiedHeader = true;
-            }
-          }
-        }
-      }
-
-      text += decoder.decode();
-      if (isExtM3uText(text)) {
-        postHlsManifest(url, text);
-      }
-    } catch {
-      // Ignore inspection errors
-    }
-  }
-
-  function inspectXhrPlaylistResponse(xhr: XMLHttpRequest, url: string): void {
-    try {
-      if (xhr.readyState !== 4) return;
-      if (xhr.responseType === '' || xhr.responseType === 'text') {
-        const text = xhr.responseText;
-        if (
-          typeof text === 'string' &&
-          text.length <= MAX_PLAYLIST_INSPECT_BYTES &&
-          isExtM3uText(text)
-        ) {
-          postHlsManifest(url, text);
-        }
-      } else if (
-        xhr.responseType === 'arraybuffer' &&
-        xhr.response instanceof ArrayBuffer &&
-        xhr.response.byteLength > 7 &&
-        xhr.response.byteLength <= MAX_PLAYLIST_INSPECT_BYTES
-      ) {
-        const text = new TextDecoder('utf-8').decode(xhr.response);
-        if (isExtM3uText(text)) {
-          postHlsManifest(url, text);
-        }
-      }
-    } catch {
-      // Ignore XHR inspection errors
-    }
   }
 
   function extractMediaUrlsFromConfigText(text: string): void {
@@ -366,6 +484,12 @@
             url: resolved,
             source: 'fetch',
           });
+        } else if (resolved && isSubtitleRequest(resolved)) {
+          postSubtitle({
+            __ddm_subtitle_detected: true,
+            url: resolved,
+            format: classifySubtitleFormat(resolved),
+          });
         }
       } catch {
         // Never interfere with fetch
@@ -398,8 +522,16 @@
                   });
                 }
 
-                if (shouldInspectPlaylistResponse(finalUrl, contentType, contentLength)) {
-                  void inspectFetchPlaylistResponse(response, finalUrl);
+                if (isSubtitleRequest(finalUrl, contentType)) {
+                  postSubtitle({
+                    __ddm_subtitle_detected: true,
+                    url: finalUrl,
+                    format: classifySubtitleFormat(finalUrl, contentType),
+                  });
+                }
+
+                if (shouldInspectTextResponse(finalUrl, contentType, contentLength)) {
+                  void inspectFetchPlaylistResponse(response, finalUrl, contentType);
                 } else if (
                   PLAYER_CONFIG_URL_RE.test(finalUrl) &&
                   contentType &&
@@ -453,6 +585,12 @@
               url: resolved,
               source: 'xhr',
             });
+          } else if (isSubtitleRequest(resolved)) {
+            postSubtitle({
+              __ddm_subtitle_detected: true,
+              url: resolved,
+              format: classifySubtitleFormat(resolved),
+            });
           }
         }
       } catch {
@@ -495,11 +633,19 @@
                 });
               }
 
+              if (isSubtitleRequest(finalUrl, contentType)) {
+                postSubtitle({
+                  __ddm_subtitle_detected: true,
+                  url: finalUrl,
+                  format: classifySubtitleFormat(finalUrl, contentType),
+                });
+              }
+
               if (
                 this.readyState === 4 &&
-                shouldInspectPlaylistResponse(finalUrl, contentType, contentLength)
+                shouldInspectTextResponse(finalUrl, contentType, contentLength)
               ) {
-                inspectXhrPlaylistResponse(this, finalUrl);
+                inspectXhrPlaylistResponse(this, finalUrl, contentType);
               } else if (
                 this.readyState === 4 &&
                 PLAYER_CONFIG_URL_RE.test(finalUrl) &&

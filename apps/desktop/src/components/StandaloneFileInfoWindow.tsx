@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  Captions,
   Clock,
   Download,
   FileDown,
@@ -243,6 +244,7 @@ export function StandaloneFileInfoWindow({
   const [probing, setProbing] = useState(false);
   const [probeInfo, setProbeInfo] = useState<ProbeInfoDto | null>(null);
   const [probeError, setProbeError] = useState(false);
+  const [includeSubtitles, setIncludeSubtitles] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
@@ -287,6 +289,7 @@ export function StandaloneFileInfoWindow({
         const matchedCat = cats.find((c) => c.id === inferredCatId);
 
         setPayload(fetchedPayload);
+        setIncludeSubtitles(true);
         setUrl(fetchedPayload.url);
         setFilename(initialName);
         setCategoryId(inferredCatId);
@@ -393,6 +396,8 @@ export function StandaloneFileInfoWindow({
     [probeInfo, payload, filename],
   );
   const hasAudioTrack = Boolean(payload?.audio_url?.trim());
+  const subtitleTracks = payload?.subtitles ?? [];
+  const subtitleCount = subtitleTracks.length;
 
   const handleCategoryChange = (nextId: string) => {
     setCategoryId(nextId);
@@ -431,6 +436,8 @@ export function StandaloneFileInfoWindow({
         audio_playlist_text: payload?.audio_playlist_text?.trim()
           ? payload.audio_playlist_text
           : null,
+        subtitles:
+          includeSubtitles && subtitleTracks.length > 0 ? subtitleTracks : [],
         filename: finalFilename || null,
         destination_dir: saveDir.trim() || null,
         category_id: categoryId || null,
@@ -515,6 +522,12 @@ export function StandaloneFileInfoWindow({
               {protocolLabel === "HLS"
                 ? dict.fileInfoWindow.audioBadgeHls
                 : dict.fileInfoWindow.audioBadgeVideo}
+            </span>
+          )}
+          {subtitleCount > 0 && (
+            <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-300">
+              <Captions className="h-3 w-3" />
+              {dict.fileInfoWindow.subtitleBadge.replace("{count}", String(subtitleCount))}
             </span>
           )}
           {payload.quality && (
@@ -690,6 +703,30 @@ export function StandaloneFileInfoWindow({
             <p className="text-[10px] text-sky-300/90">
               • {dict.fileInfoWindow.audioAttachedNote}
             </p>
+          )}
+          {subtitleCount > 0 && (
+            <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+              <input
+                type="checkbox"
+                checked={includeSubtitles}
+                onChange={(e) => setIncludeSubtitles(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 text-sky-500 accent-sky-500"
+              />
+              <span>
+                {dict.fileInfoWindow.includeSubtitles}
+                {subtitleTracks.some((s) => s.language || s.label) && (
+                  <span className="ml-1.5 text-[10px] text-amber-300/80">
+                    (
+                    {subtitleTracks
+                      .map((s) => s.label || s.language)
+                      .filter(Boolean)
+                      .slice(0, 3)
+                      .join(", ")}
+                    {subtitleTracks.length > 3 ? "…" : ""})
+                  </span>
+                )}
+              </span>
+            </label>
           )}
 
           {submitError && (

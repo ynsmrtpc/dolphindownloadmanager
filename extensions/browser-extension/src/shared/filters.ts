@@ -1,3 +1,4 @@
+import { mergeSubtitleTracks } from './subtitles';
 import {
   DetectedMedia,
   DownloadFilterInput,
@@ -947,6 +948,11 @@ export function deduplicateMediaList(
         ? prev.filename
         : incoming.filename || prev.filename;
 
+    const mergedSubtitles =
+      prev.subtitles?.length || incoming.subtitles?.length
+        ? mergeSubtitleTracks(prev.subtitles ?? [], incoming.subtitles ?? [])
+        : undefined;
+
     const merged: DetectedMedia = {
       ...prev,
       ...incoming,
@@ -967,6 +973,7 @@ export function deduplicateMediaList(
       requestHeaders: mergedHeaders,
       playlistText: incoming.playlistText ?? prev.playlistText,
       audioPlaylistText: incoming.audioPlaylistText ?? prev.audioPlaylistText,
+      subtitles: mergedSubtitles && mergedSubtitles.length > 0 ? mergedSubtitles : undefined,
       frameId: incoming.frameId ?? prev.frameId,
       detectedAt: prev.detectedAt,
     };

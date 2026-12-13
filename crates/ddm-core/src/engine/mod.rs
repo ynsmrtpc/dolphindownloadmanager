@@ -8,10 +8,13 @@ use crate::io::{
     resolve_destination_path, verify_checksum, FinalizeOutcome, PositionalFileWriter,
     ResolvedDestination,
 };
-use crate::media::{concat_hls_fmp4, concat_hls_segments, detect_ffmpeg, mux_video_audio};
+use crate::media::{
+    concat_hls_fmp4, concat_hls_segments, detect_ffmpeg, embed_subtitles_into_mp4_with_ffmpeg,
+    mux_video_audio, SubtitleFile,
+};
 use crate::models::{
     AppSettings, AuthConfig, DownloadEvent, DownloadStatus, DownloadTask, DuplicatePolicy,
-    NewDownloadRequest, Protocol, ProxyConfig, TaskProgressSnapshot,
+    NewDownloadRequest, Protocol, ProxyConfig, SubtitleTrack, TaskProgressSnapshot,
 };
 use crate::protocols::dash::{
     download_dash_tracks, fetch_mpd, DashDownloadConfig, DashProgress,
@@ -19,7 +22,8 @@ use crate::protocols::dash::{
 use crate::protocols::detect_protocol;
 use crate::protocols::ftp::{download_ftp, probe_ftp, FtpOptions, FtpProgress};
 use crate::protocols::hls::{
-    download_hls_tracks, HlsDownloadConfig, HlsDownloadResult, HlsProgress, HlsRequestConfig,
+    derive_origin_from_referer, download_hls_tracks, parse_m3u8, HlsDownloadConfig,
+    HlsDownloadResult, HlsPlaylist, HlsProgress, HlsRequestConfig,
 };
 use crate::protocols::ytdlp::{
     download_ytdlp_with_options, is_ytdlp_url, YtdlpProgress,
@@ -89,6 +93,7 @@ pub struct DownloadEngine {
     task_mirrors: Arc<StdMutex<HashMap<Uuid, Vec<String>>>>,
     explicit_filenames: Arc<StdMutex<HashSet<Uuid>>>,
     hls_playlist_cache: Arc<StdMutex<HashMap<Uuid, CachedHlsPlaylists>>>,
+    task_subtitles: Arc<StdMutex<HashMap<Uuid, Vec<SubtitleTrack>>>>,
     shutdown_token: CancellationToken,
     emitter_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
@@ -127,6 +132,7 @@ impl DownloadEngine {
             task_mirrors: Arc::new(StdMutex::new(HashMap::new())),
             explicit_filenames: Arc::new(StdMutex::new(HashSet::new())),
             hls_playlist_cache: Arc::new(StdMutex::new(HashMap::new())),
+            task_subtitles: Arc::new(StdMutex::new(HashMap::new())),
             shutdown_token,
             emitter_handle: Arc::new(Mutex::new(emitter)),
         }
@@ -351,6 +357,12 @@ impl DownloadEngine {
                     },
                 );
         }
+        if !req.subtitles.is_empty() {
+            self.task_subtitles
+                .lock()
+                .expect("task subtitles mutex poisoned")
+                .insert(id, req.subtitles);
+        }
 
         let _ = self.event_tx.send(DownloadEvent::TaskAdded {
             task: task.clone(),
@@ -509,6 +521,10 @@ impl DownloadEngine {
                 }
             }
         }
+        self.task_subtitles
+            .lock()
+            .expect("task subtitles mutex poisoned")
+            .remove(&id);
 
         if task.status != DownloadStatus::Cancelled {
             self.db
@@ -1075,9 +1091,25 @@ impl DownloadEngine {
             .await
         {
             Ok(FinalizeOutcome::Finalized(output_path)) => {
-                self.complete_task_with_output(&mut task, &runtime, output_path, final_size);
+                let subs = self.take_task_subtitles(task.id);
+                if !subs.is_empty() {
+                    process_task_subtitles_with_settings(
+                        &task,
+                        &output_path,
+                        &subs,
+                        &settings,
+                        &cancel,
+                    )
+                    .await;
+                }
+                let actual_size = tokio::fs::metadata(&output_path)
+                    .await
+                    .map(|m| m.len())
+                    .unwrap_or(final_size);
+                self.complete_task_with_output(&mut task, &runtime, output_path, actual_size);
             }
             Ok(FinalizeOutcome::Skipped(existing_path)) => {
+                self.take_task_subtitles(task.id);
                 self.complete_skipped_task(&mut task, &runtime, existing_path, Some(final_size));
             }
             Err(e) => {
@@ -1310,6 +1342,12 @@ impl DownloadEngine {
             .expect("hls playlist cache mutex poisoned")
             .remove(&task.id);
 
+        let subs = self.take_task_subtitles(task.id);
+        if !subs.is_empty() {
+            process_task_subtitles_with_settings(&task, &target_path, &subs, &settings, &cancel)
+                .await;
+        }
+
         let final_size = tokio::fs::metadata(&target_path)
             .await
             .map(|m| m.len())
@@ -1538,6 +1576,12 @@ impl DownloadEngine {
             .expect("hls playlist cache mutex poisoned")
             .remove(&task.id);
 
+        let subs = self.take_task_subtitles(task.id);
+        if !subs.is_empty() {
+            process_task_subtitles_with_settings(&task, &target_path, &subs, &settings, &cancel)
+                .await;
+        }
+
         let final_size = tokio::fs::metadata(&target_path)
             .await
             .map(|m| m.len())
@@ -1652,9 +1696,20 @@ impl DownloadEngine {
             self.fail_task(&mut task, err, false);
             return;
         }
+        move_ytdlp_sidecar_subtitles(&temp_dir, &temp_output, &target_path).await;
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
 
-        self.complete_task_with_output(&mut task, &runtime, target_path, final_size);
+        let subs = self.take_task_subtitles(task.id);
+        if !subs.is_empty() {
+            process_task_subtitles_with_settings(&task, &target_path, &subs, &settings, &cancel)
+                .await;
+        }
+
+        let actual_size = tokio::fs::metadata(&target_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(final_size);
+        self.complete_task_with_output(&mut task, &runtime, target_path, actual_size);
     }
 
     async fn execute_ftp_task(
@@ -1885,6 +1940,14 @@ impl DownloadEngine {
         self.handle_cancellation(task, stop_reason, None, None).await;
     }
 
+    fn take_task_subtitles(&self, task_id: Uuid) -> Vec<SubtitleTrack> {
+        self.task_subtitles
+            .lock()
+            .expect("task subtitles mutex poisoned")
+            .remove(&task_id)
+            .unwrap_or_default()
+    }
+
     fn complete_task_with_output(
         &self,
         task: &mut DownloadTask,
@@ -1999,6 +2062,7 @@ impl DownloadEngine {
         let reason = *stop_reason.lock().expect("stop_reason mutex poisoned");
         match reason {
             Some(StopReason::Cancel { delete_file }) => {
+                self.take_task_subtitles(task.id);
                 if let Some(t) = table {
                     t.mark_incomplete_paused();
                     let _ = self.db.upsert_segments(&t.to_persisted_segments());
@@ -2597,4 +2661,517 @@ async fn sniff_hls_manifest(
     let text = String::from_utf8_lossy(&prefix);
     let trimmed = text.trim_start_matches('\u{feff}').trim_start();
     Ok(trimmed.starts_with("#EXTM3U"))
+}
+
+/// Fetches/prepares browser-captured or explicit subtitles, saves sidecar `.vtt`/`.srt` files
+/// next to `final_video_path`, and embeds soft subtitles (`mov_text`) into `.mp4` videos when FFmpeg is available.
+///
+/// Subtitle errors are logged as warnings and never fail a completed video download.
+pub async fn process_task_subtitles(
+    task: &DownloadTask,
+    final_video_path: &Path,
+    subtitles: &[SubtitleTrack],
+    cancel: &CancellationToken,
+) {
+    process_task_subtitles_with_settings(
+        task,
+        final_video_path,
+        subtitles,
+        &AppSettings::default(),
+        cancel,
+    )
+    .await;
+}
+
+async fn process_task_subtitles_with_settings(
+    task: &DownloadTask,
+    final_video_path: &Path,
+    subtitles: &[SubtitleTrack],
+    settings: &AppSettings,
+    cancel: &CancellationToken,
+) {
+    if subtitles.is_empty() || cancel.is_cancelled() {
+        return;
+    }
+
+    let Ok(meta) = tokio::fs::metadata(final_video_path).await else {
+        return;
+    };
+    if meta.len() == 0 {
+        return;
+    }
+
+    let dest_dir = final_video_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let video_stem = final_video_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("video");
+
+    let client = match build_subtitle_http_client(task, settings) {
+        Ok(c) => Some(c),
+        Err(err) => {
+            tracing::warn!(task_id = %task.id, "failed to build subtitle HTTP client: {err}");
+            None
+        }
+    };
+    let timeout = Duration::from_secs(settings.connect_timeout_secs.max(15));
+
+    let mut prepared_files: Vec<SubtitleFile> = Vec::new();
+    let mut used_paths: HashSet<PathBuf> = HashSet::new();
+
+    for track in subtitles {
+        if cancel.is_cancelled() {
+            return;
+        }
+
+        let inline_text = track
+            .content
+            .as_deref()
+            .filter(|c| !c.trim().is_empty())
+            .map(ToString::to_string);
+
+        let raw_text = if let Some(txt) = inline_text {
+            txt
+        } else {
+            let sub_url = track.url.trim();
+            if !sub_url.to_ascii_lowercase().starts_with("http://")
+                && !sub_url.to_ascii_lowercase().starts_with("https://")
+            {
+                continue;
+            }
+            let Some(http) = client.as_ref() else {
+                continue;
+            };
+            match fetch_subtitle_text_with_timeout(http, sub_url, timeout, cancel).await {
+                Ok(txt) => txt,
+                Err(err) => {
+                    tracing::warn!(
+                        task_id = %task.id,
+                        subtitle_url = %sub_url,
+                        "failed to fetch subtitle track: {err}"
+                    );
+                    continue;
+                }
+            }
+        };
+
+        let trimmed_raw = raw_text.trim_start_matches('\u{feff}').trim_start();
+        if trimmed_raw.is_empty() {
+            continue;
+        }
+
+        let (final_text, forced_ext) = if trimmed_raw.starts_with("#EXTM3U") {
+            let Some(http) = client.as_ref() else {
+                continue;
+            };
+            let base_url = if track.url.trim().to_ascii_lowercase().starts_with("http") {
+                track.url.trim()
+            } else {
+                task.final_url.as_deref().unwrap_or(&task.url)
+            };
+            match fetch_and_merge_hls_subtitles(http, trimmed_raw, base_url, timeout, cancel).await
+            {
+                Ok(merged) if !merged.trim().is_empty() => (merged, Some("vtt")),
+                Ok(_) => continue,
+                Err(err) => {
+                    tracing::warn!(
+                        task_id = %task.id,
+                        subtitle_url = %track.url,
+                        "failed to fetch/merge HLS WebVTT subtitle playlist: {err}"
+                    );
+                    continue;
+                }
+            }
+        } else {
+            (
+                raw_text.trim_start_matches('\u{feff}').to_string(),
+                None,
+            )
+        };
+
+        let ext = forced_ext
+            .unwrap_or_else(|| infer_subtitle_extension(&final_text, track.format.as_deref(), &track.url));
+        let sidecar_path = allocate_sidecar_subtitle_path(
+            dest_dir,
+            video_stem,
+            track.language.as_deref(),
+            track.label.as_deref(),
+            ext,
+            subtitles.len() > 1,
+            &mut used_paths,
+        );
+
+        if let Err(err) = tokio::fs::write(&sidecar_path, final_text.as_bytes()).await {
+            tracing::warn!(
+                task_id = %task.id,
+                path = %sidecar_path.display(),
+                "failed to write sidecar subtitle file: {err}"
+            );
+            continue;
+        }
+
+        prepared_files.push(SubtitleFile {
+            path: sidecar_path,
+            language: track.language.clone(),
+            title: track.label.clone(),
+        });
+    }
+
+    if cancel.is_cancelled() || prepared_files.is_empty() {
+        return;
+    }
+
+    let is_mp4 = final_video_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+    if is_mp4 && detect_ffmpeg(settings.ffmpeg_path.as_deref()).is_ok() {
+        let staging_mp4 = dest_dir.join(format!(
+            ".{video_stem}_{}_sub.mp4",
+            Uuid::new_v4()
+        ));
+        if let Err(err) = embed_subtitles_into_mp4_with_ffmpeg(
+            settings.ffmpeg_path.as_deref(),
+            final_video_path,
+            &prepared_files,
+            &staging_mp4,
+        )
+        .await
+        {
+            tracing::warn!(
+                task_id = %task.id,
+                path = %final_video_path.display(),
+                "ffmpeg soft-subtitle embedding failed ({err}); keeping mp4 and sidecar subtitles"
+            );
+            let _ = tokio::fs::remove_file(&staging_mp4).await;
+        }
+    }
+}
+
+fn build_subtitle_http_client(
+    task: &DownloadTask,
+    settings: &AppSettings,
+) -> DdmResult<reqwest::Client> {
+    let mut sub_headers = task.headers.clone();
+    let has_origin = sub_headers
+        .keys()
+        .any(|k| k.trim().eq_ignore_ascii_case("origin"));
+    if !has_origin {
+        if let Some(origin) = task
+            .referer
+            .as_deref()
+            .and_then(derive_origin_from_referer)
+        {
+            sub_headers.insert("Origin".to_string(), origin);
+        }
+    }
+    build_http_client(
+        task.proxy.as_ref().or(Some(&settings.proxy)),
+        task.user_agent.as_deref().or(Some(&settings.user_agent)),
+        settings.connect_timeout_secs,
+        &sub_headers,
+        task.cookies.as_deref(),
+        task.referer.as_deref(),
+    )
+}
+
+async fn fetch_subtitle_text_with_timeout(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> DdmResult<String> {
+    let req = client.get(url).header(reqwest::header::ACCEPT, "*/*");
+    let resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(DdmError::Cancelled),
+        res = tokio::time::timeout(timeout, req.send()) => {
+            res.map_err(|_| DdmError::Timeout(format!("subtitle fetch timed out: {url}")))??
+        }
+    };
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(DdmError::HttpStatus {
+            status: status.as_u16(),
+            message: format!("failed to fetch subtitle {url}"),
+        });
+    }
+    let text = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(DdmError::Cancelled),
+        res = tokio::time::timeout(timeout, resp.text()) => {
+            res.map_err(|_| DdmError::Timeout(format!("subtitle body read timed out: {url}")))??
+        }
+    };
+    Ok(text)
+}
+
+async fn fetch_and_merge_hls_subtitles(
+    client: &reqwest::Client,
+    playlist_text: &str,
+    base_url: &str,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> DdmResult<String> {
+    let media = match parse_m3u8(playlist_text, base_url)? {
+        HlsPlaylist::Media(m) => m,
+        HlsPlaylist::Master(master) => {
+            let sub_uri = master
+                .media_renditions
+                .iter()
+                .find(|r| r.media_type.eq_ignore_ascii_case("SUBTITLES") && r.uri.is_some())
+                .and_then(|r| r.uri.clone())
+                .or_else(|| master.variants.first().map(|v| v.uri.clone()))
+                .ok_or_else(|| {
+                    DdmError::MediaError("HLS subtitle master playlist had no renditions".into())
+                })?;
+            let sub_text = fetch_subtitle_text_with_timeout(client, &sub_uri, timeout, cancel).await?;
+            match parse_m3u8(&sub_text, &sub_uri)? {
+                HlsPlaylist::Media(m) => m,
+                HlsPlaylist::Master(_) => {
+                    return Err(DdmError::MediaError(
+                        "nested HLS subtitle master playlist unsupported".into(),
+                    ))
+                }
+            }
+        }
+    };
+
+    let mut segments = Vec::with_capacity(media.segments.len());
+    for seg in &media.segments {
+        if cancel.is_cancelled() {
+            return Err(DdmError::Cancelled);
+        }
+        match fetch_subtitle_text_with_timeout(client, &seg.uri, timeout, cancel).await {
+            Ok(seg_text) => segments.push(seg_text),
+            Err(DdmError::Cancelled) => return Err(DdmError::Cancelled),
+            Err(err) => {
+                tracing::warn!(
+                    segment_url = %seg.uri,
+                    "skipping failed HLS subtitle segment: {err}"
+                );
+            }
+        }
+    }
+
+    if segments.is_empty() {
+        return Err(DdmError::MediaError(
+            "no HLS subtitle segments could be fetched".into(),
+        ));
+    }
+
+    Ok(merge_webvtt_segments(&segments))
+}
+
+/// Merges multiple HLS WebVTT segment bodies into a single valid `WEBVTT` document.
+pub fn merge_webvtt_segments(segments: &[String]) -> String {
+    let mut blocks: Vec<String> = Vec::new();
+    for seg in segments {
+        let normalized = seg.replace("\r\n", "\n").replace('\r', "\n");
+        let trimmed = normalized.trim_start_matches('\u{feff}').trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let body = strip_webvtt_header(trimmed).trim();
+        if body.is_empty() {
+            continue;
+        }
+        if blocks.last().is_some_and(|prev| prev == body) {
+            continue;
+        }
+        blocks.push(body.to_string());
+    }
+
+    if blocks.is_empty() {
+        "WEBVTT\n\n".to_string()
+    } else {
+        format!("WEBVTT\n\n{}\n", blocks.join("\n\n"))
+    }
+}
+
+fn strip_webvtt_header(text: &str) -> &str {
+    let mut lines = text.split_inclusive('\n');
+    let Some(first_line) = lines.next() else {
+        return text;
+    };
+    if !first_line.trim_end().starts_with("WEBVTT") {
+        return text;
+    }
+
+    let mut offset = first_line.len();
+    for line in lines {
+        let stripped = line.trim();
+        if stripped.is_empty() {
+            offset += line.len();
+            // Advance past any extra blank lines right after header
+            let rest = &text[offset..];
+            let non_ws_offset = rest.len() - rest.trim_start_matches('\n').len();
+            return &rest[non_ws_offset..];
+        }
+        if stripped.contains("-->") {
+            return &text[offset..];
+        }
+        let lower = stripped.to_ascii_lowercase();
+        if lower.starts_with("x-timestamp-map")
+            || lower.starts_with("kind:")
+            || lower.starts_with("language:")
+        {
+            offset += line.len();
+            continue;
+        }
+        // Cue identifier or cue text before blank line
+        return &text[offset..];
+    }
+
+    ""
+}
+
+fn infer_subtitle_extension(content: &str, format: Option<&str>, url: &str) -> &'static str {
+    let trimmed = content.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.starts_with("WEBVTT") {
+        return "vtt";
+    }
+    if trimmed.starts_with("[Script Info]") || trimmed.contains("[V4+ Styles]") {
+        return "ass";
+    }
+    if let Some(fmt) = format.map(|f| f.trim().trim_start_matches('.').to_ascii_lowercase()) {
+        match fmt.as_str() {
+            "srt" | "subrip" => return "srt",
+            "ass" => return "ass",
+            "ssa" => return "ssa",
+            "vtt" | "webvtt" => return "vtt",
+            _ => {}
+        }
+    }
+    let clean_url = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    if clean_url.ends_with(".srt") {
+        "srt"
+    } else if clean_url.ends_with(".ass") {
+        "ass"
+    } else if clean_url.ends_with(".ssa") {
+        "ssa"
+    } else if trimmed
+        .lines()
+        .take(4)
+        .any(|l| l.contains("-->") && l.contains(','))
+    {
+        "srt"
+    } else {
+        "vtt"
+    }
+}
+
+fn sanitize_subtitle_tag(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else if c.is_whitespace() {
+                '_'
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '-' || c == '_');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(16).collect())
+    }
+}
+
+fn allocate_sidecar_subtitle_path(
+    dest_dir: &Path,
+    video_stem: &str,
+    language: Option<&str>,
+    label: Option<&str>,
+    ext: &str,
+    has_multiple: bool,
+    used_paths: &mut HashSet<PathBuf>,
+) -> PathBuf {
+    let lang_tag = sanitize_subtitle_tag(language);
+    let label_tag = sanitize_subtitle_tag(label);
+
+    let base = if let Some(lang) = lang_tag {
+        format!("{video_stem}.{lang}")
+    } else if let (true, Some(lbl)) = (has_multiple, label_tag) {
+        format!("{video_stem}.{lbl}")
+    } else {
+        video_stem.to_string()
+    };
+
+    let first = dest_dir.join(format!("{base}.{ext}"));
+    if !used_paths.contains(&first) && !first.exists() {
+        used_paths.insert(first.clone());
+        return first;
+    }
+
+    for counter in 2..=10_000 {
+        let candidate = dest_dir.join(format!("{base}.{counter}.{ext}"));
+        if !used_paths.contains(&candidate) && !candidate.exists() {
+            used_paths.insert(candidate.clone());
+            return candidate;
+        }
+    }
+
+    let fallback = dest_dir.join(format!("{base}.{}.{ext}", Uuid::new_v4()));
+    used_paths.insert(fallback.clone());
+    fallback
+}
+
+async fn move_ytdlp_sidecar_subtitles(temp_dir: &Path, temp_output: &Path, target_path: &Path) {
+    let Some(dest_dir) = target_path.parent() else {
+        return;
+    };
+    let temp_stem = temp_output
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let target_stem = target_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(temp_stem);
+
+    let Ok(mut entries) = tokio::fs::read_dir(temp_dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_sub = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "vtt" | "srt" | "ass" | "ssa"));
+        if !is_sub {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let dest_name = if !temp_stem.is_empty() && fname.starts_with(temp_stem) {
+            format!("{target_stem}{}", &fname[temp_stem.len()..])
+        } else {
+            fname.to_string()
+        };
+        let dest_path = dest_dir.join(dest_name);
+        if let Err(err) = move_or_copy_file(&path, &dest_path).await {
+            tracing::warn!(
+                src = %path.display(),
+                dst = %dest_path.display(),
+                "failed to move yt-dlp sidecar subtitle: {err}"
+            );
+        }
+    }
 }

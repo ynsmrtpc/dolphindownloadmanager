@@ -4,6 +4,16 @@ export type MediaFormat = 'HLS' | 'DASH' | 'MP4' | 'WEBM' | 'MKV' | 'AUDIO' | 'O
 
 export type MediaCategory = 'hls' | 'dash' | 'video' | 'audio' | 'ytdlp';
 
+export type SubtitleFormat = 'vtt' | 'srt' | 'ass' | 'hls';
+
+export interface SubtitleTrack {
+  url: string;
+  label?: string;
+  language?: string;
+  format?: SubtitleFormat;
+  content?: string;
+}
+
 export const DEFAULT_INTERCEPTED_EXTENSIONS: readonly string[] = [
   'zip',
   'rar',
@@ -87,6 +97,7 @@ export interface DetectedMedia {
   playlistText?: string;
   audioPlaylistText?: string;
   pageTitle?: string;
+  subtitles?: SubtitleTrack[];
   isSegment?: boolean;
   frameId?: number;
   tabId: number;
@@ -107,6 +118,7 @@ export interface DownloadPayload {
   page_title?: string;
   playlist_text?: string;
   audio_playlist_text?: string;
+  subtitles?: SubtitleTrack[];
 }
 
 export type NativeMessageRequest =
@@ -172,6 +184,14 @@ export type ExtRuntimeMessage =
       type: 'youtube_page_detected';
       url: string;
       pageTitle?: string;
+    }
+  | {
+      type: 'subtitle_detected';
+      url: string;
+      label?: string;
+      language?: string;
+      format?: SubtitleFormat;
+      content?: string;
     }
   | { type: 'frame_video_state'; hasVideo: boolean }
   | { type: 'collect_page_links' }

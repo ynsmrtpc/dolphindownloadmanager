@@ -462,4 +462,69 @@ describe('sub-playlist suppression & reconciliation', () => {
     expect(reconciledTop.playlistText).toBe(videoPlaylist);
     expect(reconciledTop.audioPlaylistText).toBe(audioPlaylist);
   });
+
+  test('parses #EXT-X-MEDIA:TYPE=SUBTITLES renditions, attaches them to entries, and suppresses subtitle playlists from video list', () => {
+    const masterWithSubs = `#EXTM3U
+#EXT-X-VERSION:4
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Original",LANGUAGE="en",DEFAULT=YES,URI="aud_en.m3u8"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Türkçe",LANGUAGE="tr",DEFAULT=YES,AUTOSELECT=YES,URI="subs_tr.m3u8"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",LANGUAGE="en",URI="subs_en.vtt"
+
+#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1920x1080,AUDIO="aud",SUBTITLES="subs"
+video_1080.m3u8
+`;
+    const parsed = parseHlsMaster('https://cdn.example.com/hls/master.m3u8', masterWithSubs, {
+      pageTitle: 'Subtitle Test Movie',
+    });
+
+    expect(parsed).not.toBeNull();
+    expect(parsed!.subtitleRenditions).toEqual([
+      {
+        url: 'https://cdn.example.com/hls/subs_tr.m3u8',
+        label: 'Türkçe',
+        language: 'tr',
+        format: 'hls',
+      },
+      {
+        url: 'https://cdn.example.com/hls/subs_en.vtt',
+        label: 'English',
+        language: 'en',
+        format: 'vtt',
+      },
+    ]);
+    expect(parsed!.childPlaylistUrls).toContain('https://cdn.example.com/hls/subs_tr.m3u8');
+    expect(parsed!.childPlaylistUrls).toContain('https://cdn.example.com/hls/subs_en.vtt');
+
+    const hlsState = createTabHlsState();
+    let capturedRenditions: unknown[] = [];
+    const media = applyHlsMasterToMediaList({
+      tabId: 9,
+      masterUrl: 'https://cdn.example.com/hls/master.m3u8',
+      text: masterWithSubs,
+      pageTitle: 'Subtitle Test Movie',
+      existingMedia: [],
+      hlsState,
+      onSubtitleRenditions: (subs) => {
+        capturedRenditions = subs;
+      },
+    })!;
+
+    expect(capturedRenditions).toHaveLength(2);
+    expect(media).toHaveLength(1);
+    expect(media[0]?.subtitles).toHaveLength(2);
+    expect(isUrlSuppressedByHlsMaster(hlsState, 'https://cdn.example.com/hls/subs_tr.m3u8')).toBe(
+      true
+    );
+
+    // Subtitle HLS playlist arriving later must NOT be added as a bogus video stream or alter duration
+    const afterSubPlaylist = applyHlsMediaPlaylistToMediaList({
+      tabId: 9,
+      url: 'https://cdn.example.com/hls/subs_tr.m3u8',
+      text: '#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\nseg0.vtt\n#EXT-X-ENDLIST\n',
+      existingMedia: media,
+      hlsState,
+    });
+    expect(afterSubPlaylist).toHaveLength(1);
+    expect(afterSubPlaylist[0]?.durationSeconds).toBeUndefined();
+  });
 });

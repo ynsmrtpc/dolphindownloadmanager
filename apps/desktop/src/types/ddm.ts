@@ -150,12 +150,21 @@ export interface AppSettings {
   ffmpeg_path: string | null;
 }
 
+export interface SubtitleTrack {
+  url: string;
+  label?: string | null;
+  language?: string | null;
+  format?: string | null;
+  content?: string | null;
+}
+
 export interface NewDownloadRequest {
   url: string;
   protocol?: Protocol | null;
   audio_url?: string | null;
   playlist_text?: string | null;
   audio_playlist_text?: string | null;
+  subtitles?: SubtitleTrack[];
   filename: string | null;
   destination_dir: string | null;
   category_id: string | null;
@@ -296,6 +305,7 @@ export interface BrowserDownloadPayload {
   page_title: string | null;
   playlist_text?: string | null;
   audio_playlist_text?: string | null;
+  subtitles?: SubtitleTrack[] | null;
 }
 
 export interface AppInfoDto {

@@ -110,6 +110,46 @@ pub fn is_ytdlp_url(raw_url: &str) -> bool {
     }
 }
 
+/// Returns `true` for YouTube / YouTube Music / youtu.be URLs.
+pub fn is_youtube_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    let clean_host = host
+        .strip_prefix("www.")
+        .or_else(|| host.strip_prefix("m."))
+        .unwrap_or(&host);
+    matches!(clean_host, "youtube.com" | "youtu.be" | "music.youtube.com")
+}
+
+/// Builds `yt-dlp` subtitle flags for non-audio YouTube downloads.
+pub fn build_ytdlp_subtitle_args(
+    url: &str,
+    quality: Option<&str>,
+    has_ffmpeg: bool,
+) -> Vec<String> {
+    let is_audio = quality.is_some_and(|q| q.trim().eq_ignore_ascii_case("audio"));
+    if is_audio || !is_youtube_url(url) {
+        return Vec::new();
+    }
+    let mut args = vec![
+        "--write-subs".to_string(),
+        "--write-auto-subs".to_string(),
+        "--sub-langs".to_string(),
+        "tr,en".to_string(),
+    ];
+    if has_ffmpeg {
+        args.push("--embed-subs".to_string());
+    }
+    args
+}
+
 /// Builds `yt-dlp` format selection and container merge CLI arguments for `quality`.
 pub fn build_ytdlp_format_args(quality: Option<&str>) -> Vec<String> {
     let normalized = quality.map(|q| q.trim().to_ascii_lowercase());
@@ -244,8 +284,9 @@ pub async fn download_ytdlp_with_options(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    if let Some(ffmpeg_bin) = find_ffmpeg(ffmpeg_path) {
-        let loc = ffmpeg_bin.parent().unwrap_or(&ffmpeg_bin);
+    let ffmpeg_bin = find_ffmpeg(ffmpeg_path);
+    if let Some(ref bin) = ffmpeg_bin {
+        let loc = bin.parent().unwrap_or(bin);
         cmd.arg("--ffmpeg-location").arg(loc);
     }
 
@@ -256,6 +297,9 @@ pub async fn download_ytdlp_with_options(
         .arg(PROGRESS_TEMPLATE);
 
     for arg in build_ytdlp_format_args(quality) {
+        cmd.arg(arg);
+    }
+    for arg in build_ytdlp_subtitle_args(url, quality, ffmpeg_bin.is_some()) {
         cmd.arg(arg);
     }
 
@@ -500,5 +544,53 @@ mod tests {
         if let Some(path) = found {
             assert!(path.is_file());
         }
+    }
+
+    #[test]
+    fn builds_subtitle_args_for_non_audio_youtube_only() {
+        let yt_args = build_ytdlp_subtitle_args(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            Some("1080p"),
+            true,
+        );
+        assert_eq!(
+            yt_args,
+            vec![
+                "--write-subs",
+                "--write-auto-subs",
+                "--sub-langs",
+                "tr,en",
+                "--embed-subs",
+            ]
+        );
+
+        let no_ffmpeg_args = build_ytdlp_subtitle_args(
+            "https://youtu.be/dQw4w9WgXcQ",
+            None,
+            false,
+        );
+        assert_eq!(
+            no_ffmpeg_args,
+            vec![
+                "--write-subs",
+                "--write-auto-subs",
+                "--sub-langs",
+                "tr,en",
+            ]
+        );
+
+        let audio_args = build_ytdlp_subtitle_args(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            Some("audio"),
+            true,
+        );
+        assert!(audio_args.is_empty());
+
+        let vimeo_args = build_ytdlp_subtitle_args(
+            "https://vimeo.com/123456789",
+            Some("1080p"),
+            true,
+        );
+        assert!(vimeo_args.is_empty());
     }
 }

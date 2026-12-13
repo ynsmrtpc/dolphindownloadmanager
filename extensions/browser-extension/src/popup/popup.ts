@@ -146,12 +146,25 @@ document.addEventListener('DOMContentLoaded', () => {
       badge.className = `format-badge fmt-${item.format.toLowerCase()}`;
       badge.textContent = item.resolution || item.format;
 
+      top.append(badge);
+
+      if (item.subtitles && item.subtitles.length > 0) {
+        const subPill = document.createElement('span');
+        subPill.className = 'sub-pill';
+        subPill.textContent = `CC · Altyazı (${item.subtitles.length})`;
+        const subDetails = item.subtitles
+          .map((s) => s.label || s.language || s.format?.toUpperCase() || 'Subtitle')
+          .join(', ');
+        subPill.title = `Captured subtitles (${item.subtitles.length}): ${subDetails}`;
+        top.append(subPill);
+      }
+
       const name = document.createElement('span');
       name.className = 'media-name';
       name.textContent = item.displayLabel || item.filename;
       name.title = item.url;
 
-      top.append(badge, name);
+      top.append(name);
 
       const meta = document.createElement('div');
       meta.className = 'media-meta';

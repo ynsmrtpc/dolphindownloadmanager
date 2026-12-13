@@ -353,6 +353,24 @@ kbd {
 .fmt-mp4, .fmt-webm, .fmt-mkv, .fmt-other { background: rgba(14, 165, 233, 0.2); color: #0ea5e9; }
 .fmt-audio { background: rgba(16, 185, 129, 0.2); color: #10b981; }
 
+.sub-pill {
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  background: rgba(245, 158, 11, 0.18);
+  color: #d97706;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+@media (prefers-color-scheme: dark) {
+  .sub-pill {
+    color: #fcd34d;
+  }
+}
+
 .media-name {
   font-size: 12px;
   font-weight: 500;

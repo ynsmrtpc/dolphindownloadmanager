@@ -102,6 +102,7 @@ export function buildDefaultRequest(
     audio_url: null,
     playlist_text: null,
     audio_playlist_text: null,
+    subtitles: [],
     filename: null,
     destination_dir: null,
     category_id: null,

@@ -330,6 +330,45 @@ describe("Dolphin Download Manager UI render checks", () => {
     expect(htmlYtdlp).toContain("YT-DLP");
     expect(htmlYtdlp).toContain("1080p");
     expect(htmlYtdlp).toContain("yt-dlp + FFmpeg");
+
+    const htmlWithSubtitles = renderToString(
+      <StandaloneFileInfoWindow
+        token="with-subs"
+        initialPayload={{
+          url: "https://cdn.example.com/streams/master.m3u8",
+          filename: "subtitled-film.mp4",
+          referer: "https://example.com/watch",
+          user_agent: "Mozilla/5.0",
+          cookies: null,
+          headers: {},
+          media_type: "hls",
+          quality: "1080p",
+          show_dialog: true,
+          page_title: "Subtitled Film",
+          subtitles: [
+            {
+              url: "https://cdn.example.com/subs/tr.vtt",
+              label: "Türkçe",
+              language: "tr",
+              format: "vtt",
+            },
+            {
+              url: "https://cdn.example.com/subs/en.srt",
+              label: "English",
+              language: "en",
+              format: "srt",
+            },
+          ],
+        }}
+      />,
+    );
+    expect(htmlWithSubtitles).toContain("CC · Altyazı (2)");
+    expect(htmlWithSubtitles).toContain(
+      "Altyazıları videoyla birlikte indir ve MP4 içine göm",
+    );
+    expect(htmlWithSubtitles).toContain("Türkçe, English");
+    expect(htmlWithSubtitles).toContain('type="checkbox"');
+    expect(htmlWithSubtitles).toContain("checked");
   });
 
   it("renders StandaloneProgressWindow cleanly for downloading and completed tasks", async () => {

@@ -354,6 +354,7 @@ async fn http_bridge_endpoints_cors_and_fallback() {
                 page_title: None,
                 playlist_text: None,
                 audio_playlist_text: None,
+                subtitles: Vec::new(),
             },
         })
         .await
@@ -414,6 +415,13 @@ fn browser_payload_propagates_cached_hls_playlist_texts() {
         Some("#EXTM3U\n#EXTINF:4.0,\nseg0.jpg\n#EXT-X-ENDLIST\n".to_string());
     payload.audio_playlist_text =
         Some("#EXTM3U\n#EXTINF:4.0,\naud0.txt\n#EXT-X-ENDLIST\n".to_string());
+    payload.subtitles = vec![ddm_core::SubtitleTrack {
+        url: "https://cdn.example.com/subs/tr.vtt".to_string(),
+        label: Some("Türkçe".to_string()),
+        language: Some("tr".to_string()),
+        format: Some("vtt".to_string()),
+        content: Some("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nSelam\n".to_string()),
+    }];
 
     let json = serde_json::to_string(&payload).unwrap();
     let parsed: BrowserDownloadPayload = serde_json::from_str(&json).unwrap();
@@ -422,6 +430,7 @@ fn browser_payload_propagates_cached_hls_playlist_texts() {
     assert_eq!(req.protocol, Some(ddm_core::Protocol::Hls));
     assert_eq!(req.playlist_text, payload.playlist_text);
     assert_eq!(req.audio_playlist_text, payload.audio_playlist_text);
+    assert_eq!(req.subtitles, payload.subtitles);
 }
 
 #[tokio::test]

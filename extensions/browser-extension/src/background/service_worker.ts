@@ -27,12 +27,18 @@ import {
   shouldSuppressVideoPlayback,
 } from '../shared/youtube';
 import {
+  classifySubtitleFormat,
+  isSubtitleRequest,
+  mergeSubtitleTracks,
+} from '../shared/subtitles';
+import {
   DEFAULT_SETTINGS,
   DetectedMedia,
   DownloadPayload,
   ExtRuntimeMessage,
   ExtensionSettings,
   PageLinkItem,
+  SubtitleTrack,
 } from '../shared/types';
 
 const SETTINGS_STORAGE_KEY = 'ddm_settings';
@@ -60,6 +66,7 @@ let bypassHeld = false;
 let bypassHeldAt = 0;
 
 const tabMediaMap = new Map<number, DetectedMedia[]>();
+const tabSubtitleMap = new Map<number, SubtitleTrack[]>();
 const tabHlsStateMap = new Map<number, TabHlsState>();
 const tabUrlMap = new Map<number, string>();
 const tabTitleMap = new Map<number, string>();
@@ -237,9 +244,39 @@ function notifyTabMedia(tabId: number, media: DetectedMedia[]): void {
   }
 }
 
+function attachTabSubtitlesToItem(tabId: number, item: DetectedMedia): DetectedMedia {
+  if (item.mediaType === 'audio') return item;
+  const tabSubs = tabSubtitleMap.get(tabId);
+  if (!tabSubs || tabSubs.length === 0) return item;
+  const merged = mergeSubtitleTracks(item.subtitles ?? [], tabSubs);
+  return merged.length > 0 ? { ...item, subtitles: merged } : item;
+}
+
+function attachTabSubtitlesToList(tabId: number, items: readonly DetectedMedia[]): DetectedMedia[] {
+  const tabSubs = tabSubtitleMap.get(tabId);
+  if (!tabSubs || tabSubs.length === 0) return [...items];
+  return items.map((item) => attachTabSubtitlesToItem(tabId, item));
+}
+
+function addTabSubtitles(tabId: number, incoming: SubtitleTrack | readonly SubtitleTrack[]): void {
+  if (tabId < 0) return;
+  const prev = tabSubtitleMap.get(tabId) ?? [];
+  const next = mergeSubtitleTracks(prev, incoming);
+  if (next.length === 0) return;
+  tabSubtitleMap.set(tabId, next);
+
+  const existingMedia = tabMediaMap.get(tabId);
+  if (existingMedia && existingMedia.length > 0) {
+    const updated = attachTabSubtitlesToList(tabId, existingMedia);
+    tabMediaMap.set(tabId, updated);
+    notifyTabMedia(tabId, updated);
+  }
+}
+
 function clearTabMedia(tabId: number): void {
   if (tabId < 0) return;
   tabMediaMap.delete(tabId);
+  tabSubtitleMap.delete(tabId);
   tabHlsStateMap.delete(tabId);
   tabSubframeVideoMap.delete(tabId);
   void updateTabBadge(tabId, 0);
@@ -462,7 +499,8 @@ function addDetectedMediaToTab(tabId: number, media: DetectedMedia): void {
     return;
   }
 
-  const next = deduplicateMediaList(existing, media);
+  const enrichedMedia = attachTabSubtitlesToItem(tabId, media);
+  const next = deduplicateMediaList(existing, enrichedMedia);
   tabMediaMap.set(tabId, next);
 
   void updateTabBadge(tabId, next.length);
@@ -580,6 +618,14 @@ function handleSniffResponse(details: chrome.webRequest.WebResponseHeadersDetail
   }
 
   const contentType = getHeaderValue(details.responseHeaders, 'content-type');
+  if (isHttpUrl(details.url) && isSubtitleRequest(details.url, contentType)) {
+    addTabSubtitles(details.tabId, {
+      url: details.url,
+      format: classifySubtitleFormat(details.url, contentType),
+    });
+    return;
+  }
+
   const rawLength = getHeaderValue(details.responseHeaders, 'content-length');
   const contentLength = rawLength ? Number.parseInt(rawLength, 10) : undefined;
   const contentRange = getHeaderValue(details.responseHeaders, 'content-range');
@@ -687,6 +733,7 @@ registerWebRequestListeners();
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabMediaMap.delete(tabId);
+  tabSubtitleMap.delete(tabId);
   tabHlsStateMap.delete(tabId);
   tabUrlMap.delete(tabId);
   tabTitleMap.delete(tabId);
@@ -839,6 +886,7 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
       const hlsState = getTabHlsState(tabId);
       const existingMedia = tabMediaMap.get(tabId) ?? [];
       const defaultReferer = resolveFrameReferer(sender, tabId);
+      let discoveredSubs: SubtitleTrack[] = [];
 
       const next = isMasterPlaylist(message.text)
         ? applyHlsMasterToMediaList({
@@ -849,6 +897,9 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
             existingMedia,
             hlsState,
             defaultReferer,
+            onSubtitleRenditions: (subs) => {
+              discoveredSubs = subs;
+            },
           })
         : applyHlsMediaPlaylistToMediaList({
             tabId,
@@ -860,12 +911,39 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
             defaultReferer,
           });
 
+      if (discoveredSubs.length > 0) {
+        tabSubtitleMap.set(
+          tabId,
+          mergeSubtitleTracks(tabSubtitleMap.get(tabId) ?? [], discoveredSubs)
+        );
+      }
+
       if (next) {
-        tabMediaMap.set(tabId, next);
-        void updateTabBadge(tabId, next.length);
-        notifyTabMedia(tabId, next);
+        const enriched = attachTabSubtitlesToList(tabId, next);
+        tabMediaMap.set(tabId, enriched);
+        void updateTabBadge(tabId, enriched.length);
+        notifyTabMedia(tabId, enriched);
       }
       sendResponse({ ok: Boolean(next) });
+      return false;
+    }
+
+    case 'subtitle_detected': {
+      const tabId = sender.tab?.id;
+      if (tabId === undefined || tabId < 0 || typeof message.url !== 'string') {
+        sendResponse({ ok: false });
+        return false;
+      }
+      const format =
+        message.format ?? classifySubtitleFormat(message.url, undefined, message.content);
+      addTabSubtitles(tabId, {
+        url: message.url,
+        label: message.label,
+        language: message.language,
+        format,
+        content: message.content,
+      });
+      sendResponse({ ok: true });
       return false;
     }
 
@@ -957,6 +1035,11 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
           media.audioPlaylistText ||
           (audioCanon ? hlsState?.playlistTexts.get(audioCanon) : undefined) ||
           undefined;
+        const tabSubs = tabSubtitleMap.get(media.tabId) ?? [];
+        const subtitles =
+          media.mediaType === 'audio'
+            ? undefined
+            : mergeSubtitleTracks(media.subtitles ?? [], tabSubs);
 
         const payload: DownloadPayload = {
           url: media.url,
@@ -972,6 +1055,7 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
           page_title: pageTitle,
           playlist_text: playlistText,
           audio_playlist_text: audioPlaylistText,
+          subtitles: subtitles && subtitles.length > 0 ? subtitles : undefined,
         };
         const res = await bridge.addDownload(payload);
         sendResponse(res);

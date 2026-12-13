@@ -8,7 +8,8 @@ import {
   sanitizeFilename,
   suppressSegmentNoise,
 } from './filters';
-import { DetectedMedia } from './types';
+import { classifySubtitleFormat, mergeSubtitleTracks } from './subtitles';
+import { DetectedMedia, SubtitleTrack } from './types';
 
 export interface HlsAudioRendition {
   groupId: string;
@@ -56,6 +57,7 @@ export interface HlsMasterParseResult {
   isMaster: true;
   masterUrl: string;
   audioRenditions: HlsAudioRendition[];
+  subtitleRenditions: SubtitleTrack[];
   variants: HlsVideoVariant[];
   entries: HlsParsedEntry[];
   childPlaylistUrls: string[];
@@ -64,6 +66,7 @@ export interface HlsMasterParseResult {
 export interface TabHlsState {
   masterUrls: Set<string>;
   suppressedChildUrls: Set<string>;
+  subtitleUrls?: Set<string>;
   childToMasters: Map<string, Set<string>>;
   mediaDurations: Map<string, number>;
   playlistTexts: Map<string, string>;
@@ -331,6 +334,7 @@ export function parseHlsMaster(
 
   const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
   const audioRenditions: HlsAudioRendition[] = [];
+  const rawSubtitleRenditions: SubtitleTrack[] = [];
   const variants: HlsVideoVariant[] = [];
 
   for (let i = 0; i < lines.length; i++) {
@@ -339,7 +343,8 @@ export function parseHlsMaster(
 
     if (line.toUpperCase().startsWith('#EXT-X-MEDIA:')) {
       const attrs = parseHlsAttributes(line.slice('#EXT-X-MEDIA:'.length));
-      if ((attrs.TYPE ?? '').toUpperCase() === 'AUDIO' && attrs['GROUP-ID']) {
+      const mediaType = (attrs.TYPE ?? '').toUpperCase();
+      if (mediaType === 'AUDIO' && attrs['GROUP-ID']) {
         const uri = attrs.URI ? resolveHlsUrl(masterUrl, attrs.URI) : undefined;
         audioRenditions.push({
           groupId: attrs['GROUP-ID'],
@@ -349,6 +354,17 @@ export function parseHlsMaster(
           autoselect: (attrs.AUTOSELECT ?? '').toUpperCase() === 'YES',
           uri,
           channels: attrs.CHANNELS,
+        });
+      } else if (mediaType === 'SUBTITLES' && attrs.URI) {
+        const uri = resolveHlsUrl(masterUrl, attrs.URI);
+        const language = attrs.LANGUAGE?.trim() || undefined;
+        const label = formatAudioLabel(attrs.NAME, language);
+        const format = classifySubtitleFormat(uri) ?? 'hls';
+        rawSubtitleRenditions.push({
+          url: uri,
+          ...(label ? { label } : {}),
+          ...(language ? { language } : {}),
+          format,
         });
       }
       continue;
@@ -479,6 +495,8 @@ export function parseHlsMaster(
     return (a.audioLabel ?? '').localeCompare(b.audioLabel ?? '');
   });
 
+  const subtitleRenditions = mergeSubtitleTracks([], rawSubtitleRenditions);
+
   const childSet = new Set<string>();
   for (const v of variants) {
     childSet.add(v.url);
@@ -488,11 +506,15 @@ export function parseHlsMaster(
       childSet.add(a.uri);
     }
   }
+  for (const s of subtitleRenditions) {
+    childSet.add(s.url);
+  }
 
   return {
     isMaster: true,
     masterUrl,
     audioRenditions,
+    subtitleRenditions,
     variants,
     entries: rawEntries,
     childPlaylistUrls: [...childSet],
@@ -503,6 +525,7 @@ export function createTabHlsState(): TabHlsState {
   return {
     masterUrls: new Set<string>(),
     suppressedChildUrls: new Set<string>(),
+    subtitleUrls: new Set<string>(),
     childToMasters: new Map<string, Set<string>>(),
     mediaDurations: new Map<string, number>(),
     playlistTexts: new Map<string, string>(),
@@ -692,12 +715,23 @@ export function applyHlsMasterToMediaList(opts: {
   hlsState: TabHlsState;
   defaultReferer?: string;
   maxItems?: number;
+  onSubtitleRenditions?: (subtitles: SubtitleTrack[]) => void;
 }): DetectedMedia[] | null {
   const parsed = parseHlsMaster(opts.masterUrl, opts.text, { pageTitle: opts.pageTitle });
   if (!parsed) return null;
 
   const masterCanon = normalizeUrlForDedup(opts.masterUrl);
   opts.hlsState.masterUrls.add(masterCanon);
+
+  for (const sub of parsed.subtitleRenditions) {
+    if (!opts.hlsState.subtitleUrls) {
+      opts.hlsState.subtitleUrls = new Set<string>();
+    }
+    opts.hlsState.subtitleUrls.add(normalizeUrlForDedup(sub.url));
+  }
+  if (parsed.subtitleRenditions.length > 0) {
+    opts.onSubtitleRenditions?.(parsed.subtitleRenditions);
+  }
 
   for (const childUrl of parsed.childPlaylistUrls) {
     const childCanon = normalizeUrlForDedup(childUrl);
@@ -788,6 +822,7 @@ export function applyHlsMasterToMediaList(opts: {
       playlistText,
       audioPlaylistText,
       pageTitle: opts.pageTitle,
+      subtitles: parsed.subtitleRenditions.length > 0 ? parsed.subtitleRenditions : undefined,
       tabId: opts.tabId,
       detectedAt: now,
     };
@@ -826,6 +861,9 @@ export function applyHlsMediaPlaylistToMediaList(opts: {
 
   const isSuppressed = isUrlSuppressedByHlsMaster(opts.hlsState, mediaCanon);
   if (isSuppressed) {
+    if (opts.hlsState.subtitleUrls?.has(mediaCanon)) {
+      return [...opts.existingMedia];
+    }
     const linkedMasters = opts.hlsState.childToMasters.get(mediaCanon);
     const updated = opts.existingMedia.map((item) => {
       const itemMasterCanon = item.parentMasterUrl

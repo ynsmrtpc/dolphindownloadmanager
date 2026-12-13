@@ -1,3 +1,4 @@
+import { mergeSubtitleTracks } from './subtitles';
 import {
   BridgeResponse,
   DdmStatusSnapshot,
@@ -138,6 +139,10 @@ function normalizeDownloadPayload(payload: DownloadPayload): DownloadPayload {
   ) {
     filename = filename.replace(/\.(?:txt|m3u8|m3u|mpd)$/i, '.mp4');
   }
+  const subtitles =
+    payload.subtitles && payload.subtitles.length > 0
+      ? mergeSubtitleTracks([], payload.subtitles)
+      : undefined;
   return {
     ...payload,
     filename,
@@ -147,6 +152,7 @@ function normalizeDownloadPayload(payload: DownloadPayload): DownloadPayload {
     audio_playlist_text: payload.audio_playlist_text?.trim()
       ? payload.audio_playlist_text
       : undefined,
+    subtitles: subtitles && subtitles.length > 0 ? subtitles : undefined,
   };
 }
 
