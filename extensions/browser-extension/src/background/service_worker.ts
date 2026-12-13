@@ -12,10 +12,14 @@ import {
   applyHlsMasterToMediaList,
   applyHlsMediaPlaylistToMediaList,
   createTabHlsState,
+  deriveOriginFromReferer,
   harvestHeadersForSuppressedMedia,
   isMasterPlaylist,
   isUrlSuppressedByHlsMaster,
+  recordHarvestedHeaders,
+  resolveFrameReferer as resolveFrameRefererUrl,
   TabHlsState,
+  withDerivedOriginHeaders,
 } from '../shared/hls_parser';
 import {
   isYouTubePageUrl,
@@ -476,6 +480,26 @@ chrome.webRequest.onBeforeRequest.addListener(
   { urls: ['http://*/*', 'https://*/*'], types: ['main_frame'] }
 );
 
+function resolveFrameReferer(
+  sender: chrome.runtime.MessageSender,
+  tabId: number
+): string | undefined {
+  return resolveFrameRefererUrl({
+    senderUrl: sender.url,
+    tabUrl: sender.tab?.url,
+    fallbackTabUrl: tabUrlMap.get(tabId),
+  });
+}
+
+const IGNORED_HEADER_HARVEST_TYPES = new Set([
+  'stylesheet',
+  'font',
+  'script',
+  'ping',
+  'csp_report',
+  'websocket',
+]);
+
 function handleSendHeaders(details: chrome.webRequest.WebRequestHeadersDetails): void {
   if (details.tabId < 0 || !details.requestHeaders) return;
 
@@ -484,23 +508,69 @@ function handleSendHeaders(details: chrome.webRequest.WebRequestHeadersDetails):
   const userAgent = getHeaderValue(details.requestHeaders, 'user-agent');
   const authorization = getHeaderValue(details.requestHeaders, 'authorization');
 
-  const headers: Record<string, string> = {};
-  if (referer) headers.Referer = referer;
-  if (origin) headers.Origin = origin;
-  if (userAgent) headers['User-Agent'] = userAgent;
-  if (authorization) headers.Authorization = authorization;
+  const rawHeaders: Record<string, string> = {};
+  if (referer) rawHeaders.Referer = referer;
+  if (origin) rawHeaders.Origin = origin;
+  if (userAgent) rawHeaders['User-Agent'] = userAgent;
+  if (authorization) rawHeaders.Authorization = authorization;
 
-  if (Object.keys(headers).length === 0) return;
+  const headers = withDerivedOriginHeaders(referer, rawHeaders);
+  if (!headers) return;
 
   requestHeadersCache.set(details.requestId, {
     referer,
-    origin,
+    origin: headers.Origin ?? origin,
     userAgent,
     authorization,
     headers,
     timestamp: Date.now(),
   });
   pruneRequestHeadersCache();
+
+  if (!IGNORED_HEADER_HARVEST_TYPES.has(details.type) && isHttpUrl(details.url)) {
+    const hlsState = getTabHlsState(details.tabId);
+    const canonicalUrl = normalizeUrlForDedup(details.url);
+    recordHarvestedHeaders(hlsState, canonicalUrl, referer, headers);
+
+    const existing = tabMediaMap.get(details.tabId);
+    if (existing && existing.length > 0) {
+      if (isUrlSuppressedByHlsMaster(hlsState, canonicalUrl)) {
+        const updated = harvestHeadersForSuppressedMedia(
+          hlsState,
+          existing,
+          { canonicalUrl, referer, requestHeaders: headers },
+          true
+        );
+        if (updated !== existing) {
+          tabMediaMap.set(details.tabId, updated);
+          notifyTabMedia(details.tabId, updated);
+        }
+      } else {
+        let changed = false;
+        const updated = existing.map((item) => {
+          const itemAudioCanon = item.audioUrl ? normalizeUrlForDedup(item.audioUrl) : undefined;
+          if (item.canonicalUrl !== canonicalUrl && itemAudioCanon !== canonicalUrl) {
+            return item;
+          }
+          changed = true;
+          const nextReferer = referer ?? item.referer;
+          const mergedHeaders = withDerivedOriginHeaders(nextReferer, {
+            ...(item.requestHeaders ?? {}),
+            ...headers,
+          });
+          return {
+            ...item,
+            referer: nextReferer,
+            requestHeaders: mergedHeaders,
+          };
+        });
+        if (changed) {
+          tabMediaMap.set(details.tabId, updated);
+          notifyTabMedia(details.tabId, updated);
+        }
+      }
+    }
+  }
 }
 
 function handleSniffResponse(details: chrome.webRequest.WebResponseHeadersDetails): void {
@@ -549,12 +619,7 @@ function handleSniffResponse(details: chrome.webRequest.WebResponseHeadersDetail
     return;
   }
 
-  const requestHeaders: Record<string, string> = {
-    ...(cachedReqHeaders?.headers ?? {}),
-  };
-  if (referer && !requestHeaders.Referer) {
-    requestHeaders.Referer = referer;
-  }
+  const requestHeaders = withDerivedOriginHeaders(referer, cachedReqHeaders?.headers);
 
   const media: DetectedMedia = {
     id: `${details.tabId}:${classified.canonicalUrl}`,
@@ -567,7 +632,7 @@ function handleSniffResponse(details: chrome.webRequest.WebResponseHeadersDetail
     sizeBytes: classified.sizeBytes,
     quality: classified.quality,
     referer,
-    requestHeaders: Object.keys(requestHeaders).length > 0 ? requestHeaders : undefined,
+    requestHeaders,
     pageTitle,
     isSegment: classified.isSegment,
     tabId: details.tabId,
@@ -714,7 +779,7 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
         return false;
       }
 
-      const referer = sender.tab?.url || tabUrlMap.get(tabId) || sender.url || undefined;
+      const referer = resolveFrameReferer(sender, tabId);
       if (
         shouldSuppressVideoPlayback({
           mediaUrl: message.url,
@@ -727,6 +792,7 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
         return false;
       }
 
+      const requestHeaders = withDerivedOriginHeaders(referer);
       const media: DetectedMedia = {
         id: `${tabId}:${classified.canonicalUrl}`,
         url: classified.url,
@@ -738,7 +804,7 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
         sizeBytes: classified.sizeBytes,
         quality: classified.quality,
         referer,
-        requestHeaders: referer ? { Referer: referer } : undefined,
+        requestHeaders,
         pageTitle,
         isSegment: classified.isSegment,
         frameId: sender.frameId,
@@ -772,7 +838,7 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
 
       const hlsState = getTabHlsState(tabId);
       const existingMedia = tabMediaMap.get(tabId) ?? [];
-      const defaultReferer = sender.tab?.url || tabUrlMap.get(tabId) || sender.url || undefined;
+      const defaultReferer = resolveFrameReferer(sender, tabId);
 
       const next = isMasterPlaylist(message.text)
         ? applyHlsMasterToMediaList({
@@ -863,19 +929,34 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
         if (!cookies && media.audioUrl) {
           cookies = await collectCookiesForUrl(media.audioUrl);
         }
+        const hlsState = tabHlsStateMap.get(media.tabId);
+        const videoCanon = normalizeUrlForDedup(media.url);
+        const audioCanon = media.audioUrl ? normalizeUrlForDedup(media.audioUrl) : undefined;
         const pageTitle =
           media.pageTitle || tabTitleMap.get(media.tabId) || sender.tab?.title || undefined;
         const referer =
           media.referer ||
           media.requestHeaders?.Referer ||
+          (sender.url && isHttpUrl(sender.url) ? sender.url : undefined) ||
           sender.tab?.url ||
           tabUrlMap.get(media.tabId) ||
           undefined;
-        const userAgent = media.requestHeaders?.['User-Agent'] || navigator.userAgent;
+        const requestHeaders = withDerivedOriginHeaders(referer, media.requestHeaders);
+        if (requestHeaders && !requestHeaders.Origin && referer) {
+          const origin = deriveOriginFromReferer(referer);
+          if (origin) requestHeaders.Origin = origin;
+        }
+        const userAgent = requestHeaders?.['User-Agent'] || navigator.userAgent;
         const filename =
           media.mediaType === 'hls' || media.mediaType === 'dash'
             ? ensureMp4Extension(media.filename)
             : media.filename;
+        const playlistText =
+          media.playlistText || hlsState?.playlistTexts.get(videoCanon) || undefined;
+        const audioPlaylistText =
+          media.audioPlaylistText ||
+          (audioCanon ? hlsState?.playlistTexts.get(audioCanon) : undefined) ||
+          undefined;
 
         const payload: DownloadPayload = {
           url: media.url,
@@ -883,12 +964,14 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
           referer,
           user_agent: userAgent,
           cookies,
-          headers: media.requestHeaders,
+          headers: requestHeaders,
           audio_url: media.audioUrl,
           media_type: media.mediaType,
           quality: media.quality,
           show_dialog: true,
           page_title: pageTitle,
+          playlist_text: playlistText,
+          audio_playlist_text: audioPlaylistText,
         };
         const res = await bridge.addDownload(payload);
         sendResponse(res);

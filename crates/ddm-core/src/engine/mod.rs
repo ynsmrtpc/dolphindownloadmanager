@@ -71,6 +71,12 @@ struct ActiveTask {
     join_handle: Option<JoinHandle<()>>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct CachedHlsPlaylists {
+    video: Option<String>,
+    audio: Option<String>,
+}
+
 /// Core download orchestrator owning persistence, global rate limiting,
 /// event broadcasting, and active segmented download workers.
 #[derive(Clone)]
@@ -82,6 +88,7 @@ pub struct DownloadEngine {
     task_policies: Arc<StdMutex<HashMap<Uuid, DuplicatePolicy>>>,
     task_mirrors: Arc<StdMutex<HashMap<Uuid, Vec<String>>>>,
     explicit_filenames: Arc<StdMutex<HashSet<Uuid>>>,
+    hls_playlist_cache: Arc<StdMutex<HashMap<Uuid, CachedHlsPlaylists>>>,
     shutdown_token: CancellationToken,
     emitter_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
@@ -119,6 +126,7 @@ impl DownloadEngine {
             task_policies: Arc::new(StdMutex::new(HashMap::new())),
             task_mirrors: Arc::new(StdMutex::new(HashMap::new())),
             explicit_filenames: Arc::new(StdMutex::new(HashSet::new())),
+            hls_playlist_cache: Arc::new(StdMutex::new(HashMap::new())),
             shutdown_token,
             emitter_handle: Arc::new(Mutex::new(emitter)),
         }
@@ -200,9 +208,28 @@ impl DownloadEngine {
         if Protocol::from_str_name(parsed.scheme()).is_none() {
             return Err(DdmError::ProtocolUnsupported(parsed.scheme().to_string()));
         }
-        let protocol = req
-            .protocol
-            .unwrap_or_else(|| detect_protocol(&req.url, None));
+        let cached_video_playlist = req
+            .playlist_text
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string);
+        let cached_audio_playlist = req
+            .audio_playlist_text
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string);
+        let has_cached_extm3u = cached_video_playlist.as_deref().is_some_and(|t| {
+            t.trim_start_matches('\u{feff}')
+                .trim_start()
+                .starts_with("#EXTM3U")
+        });
+        let protocol = req.protocol.unwrap_or_else(|| {
+            if has_cached_extm3u {
+                Protocol::Hls
+            } else {
+                detect_protocol(&req.url, None)
+            }
+        });
         let audio_url = req
             .audio_url
             .as_deref()
@@ -311,6 +338,18 @@ impl DownloadEngine {
                 .lock()
                 .expect("explicit filenames mutex poisoned")
                 .insert(id);
+        }
+        if cached_video_playlist.is_some() || cached_audio_playlist.is_some() {
+            self.hls_playlist_cache
+                .lock()
+                .expect("hls playlist cache mutex poisoned")
+                .insert(
+                    id,
+                    CachedHlsPlaylists {
+                        video: cached_video_playlist,
+                        audio: cached_audio_playlist,
+                    },
+                );
         }
 
         let _ = self.event_tx.send(DownloadEvent::TaskAdded {
@@ -1085,6 +1124,16 @@ impl DownloadEngine {
         hls_cfg.max_retries = settings.max_retries;
         hls_cfg.retry_base_delay = retry_base_delay(&settings);
         hls_cfg.request = req_cfg;
+        if let Some(cached) = self
+            .hls_playlist_cache
+            .lock()
+            .expect("hls playlist cache mutex poisoned")
+            .get(&task.id)
+            .cloned()
+        {
+            hls_cfg.cached_playlist_text = cached.video;
+            hls_cfg.cached_audio_playlist_text = cached.audio;
+        }
 
         let runtime_cb = Arc::clone(&runtime);
         let db_cb = Arc::clone(&self.db);
@@ -1255,6 +1304,11 @@ impl DownloadEngine {
             return;
         }
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+
+        self.hls_playlist_cache
+            .lock()
+            .expect("hls playlist cache mutex poisoned")
+            .remove(&task.id);
 
         let final_size = tokio::fs::metadata(&target_path)
             .await
@@ -1478,6 +1532,11 @@ impl DownloadEngine {
             return;
         }
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+
+        self.hls_playlist_cache
+            .lock()
+            .expect("hls playlist cache mutex poisoned")
+            .remove(&task.id);
 
         let final_size = tokio::fs::metadata(&target_path)
             .await

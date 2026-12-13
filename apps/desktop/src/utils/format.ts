@@ -100,6 +100,8 @@ export function buildDefaultRequest(
     url,
     protocol: null,
     audio_url: null,
+    playlist_text: null,
+    audio_playlist_text: null,
     filename: null,
     destination_dir: null,
     category_id: null,

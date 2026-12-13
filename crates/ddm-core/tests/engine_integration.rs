@@ -1641,3 +1641,161 @@ async fn m_background_queue_scheduler_does_not_pause_active_main_queue_download(
     server_handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn n_hls_cached_extm3u_fallback_when_playlist_returns_404_remuxes_to_mp4() {
+    let dir = temp_test_dir("hls_cached_404_engine");
+    let seg_temp = dir.join("temp_segments");
+    let db = fast_retry_db(&dir);
+    let mut settings = db.get_settings().unwrap();
+    settings.temp_dir = seg_temp;
+    settings.max_retries = 0;
+    db.save_settings(&settings).unwrap();
+
+    let video_pl = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:0.5,\nv0.jpg\n#EXTINF:0.5,\nv1.png\n#EXT-X-ENDLIST\n";
+    let audio_pl = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:0.5,\na0.txt\n#EXTINF:0.5,\na1.html\n#EXT-X-ENDLIST\n";
+
+    let mut segment_routes: HashMap<String, (String, Vec<u8>)> = HashMap::new();
+    let has_ffmpeg = if let Some(ffmpeg) = find_ffmpeg(None) {
+        for (idx, route) in ["/hls/v0.jpg", "/hls/v1.png"].iter().enumerate() {
+            let ts_path = dir.join(format!("vid_{idx}.ts"));
+            let out = tokio::process::Command::new(&ffmpeg)
+                .args([
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=green:s=160x120:d=0.5",
+                    "-c:v",
+                    "mpeg2video",
+                    ts_path.to_str().unwrap(),
+                ])
+                .output()
+                .await
+                .unwrap();
+            assert!(out.status.success());
+            segment_routes.insert((*route).into(), ("image/jpeg".into(), std::fs::read(&ts_path).unwrap()));
+            let _ = std::fs::remove_file(&ts_path);
+        }
+        for (idx, route) in ["/hls/a0.txt", "/hls/a1.html"].iter().enumerate() {
+            let ts_path = dir.join(format!("aud_{idx}.ts"));
+            let out = tokio::process::Command::new(&ffmpeg)
+                .args([
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=660:duration=0.5",
+                    "-c:a",
+                    "aac",
+                    ts_path.to_str().unwrap(),
+                ])
+                .output()
+                .await
+                .unwrap();
+            assert!(out.status.success());
+            segment_routes.insert((*route).into(), ("text/plain".into(), std::fs::read(&ts_path).unwrap()));
+            let _ = std::fs::remove_file(&ts_path);
+        }
+        true
+    } else {
+        segment_routes.insert("/hls/v0.jpg".into(), ("image/jpeg".into(), b"VID0|".to_vec()));
+        segment_routes.insert("/hls/v1.png".into(), ("image/png".into(), b"VID1".to_vec()));
+        segment_routes.insert("/hls/a0.txt".into(), ("text/plain".into(), b"AUD0|".to_vec()));
+        segment_routes.insert("/hls/a1.html".into(), ("text/html".into(), b"AUD1".to_vec()));
+        false
+    };
+
+    // Custom HTTP server: playlist URLs return 404, segments require Origin == https://rapidrame.com
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let routes_arc = Arc::new(segment_routes);
+    let server_handle = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let routes = Arc::clone(&routes_arc);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = match stream.read(&mut buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let raw_path = req_str
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+                let path = raw_path.split('?').next().unwrap_or(raw_path);
+                let origin = req_str
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("origin:"))
+                    .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()))
+                    .unwrap_or_default();
+                let referer = req_str
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("referer:"))
+                    .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()))
+                    .unwrap_or_default();
+
+                if origin != "https://rapidrame.com" || referer != "https://rapidrame.com/embed/42" {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+
+                if let Some((ct, body)) = routes.get(path) {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                } else {
+                    // Playlists (/hls/sublist_2.txt, /hls/sublist_aud1.txt) return HTTP 404!
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            });
+        }
+    });
+
+    let base_url = format!("http://{addr}");
+    let engine = DownloadEngine::new(Arc::clone(&db));
+    let mut rx = engine.subscribe();
+
+    let mut req = NewDownloadRequest::new(format!("{base_url}/hls/sublist_2.txt?s=abc"));
+    req.protocol = Some(Protocol::Hls);
+    req.audio_url = Some(format!("{base_url}/hls/sublist_aud1.txt?s=abc"));
+    req.filename = Some("The Odyssey (1080p - Original Audio).mp4".to_string());
+    req.destination_dir = Some(dir.clone());
+    req.referer = Some("https://rapidrame.com/embed/42".to_string());
+    req.playlist_text = Some(video_pl.to_string());
+    req.audio_playlist_text = Some(audio_pl.to_string());
+
+    let task = engine.add_download(req).await.unwrap();
+    let (output_path, total_bytes) = match wait_for_terminal_event(&mut rx, task.id, 15).await {
+        DownloadEvent::TaskCompleted {
+            output_path,
+            total_bytes,
+            ..
+        } => (output_path, total_bytes),
+        other => panic!("expected TaskCompleted via cached #EXTM3U fallback, got {other:?}"),
+    };
+
+    assert_eq!(output_path, dir.join("The Odyssey (1080p - Original Audio).mp4"));
+    assert!(output_path.exists());
+    assert!(total_bytes > 0);
+    if has_ffmpeg {
+        let final_bytes = std::fs::read(&output_path).unwrap();
+        assert!(final_bytes.windows(4).any(|w| w == b"ftyp"));
+    }
+
+    engine.shutdown().await;
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -84,6 +84,8 @@ export interface DetectedMedia {
   parentMasterUrl?: string;
   referer?: string;
   requestHeaders?: Record<string, string>;
+  playlistText?: string;
+  audioPlaylistText?: string;
   pageTitle?: string;
   isSegment?: boolean;
   frameId?: number;
@@ -103,6 +105,8 @@ export interface DownloadPayload {
   quality?: string;
   show_dialog?: boolean;
   page_title?: string;
+  playlist_text?: string;
+  audio_playlist_text?: string;
 }
 
 export type NativeMessageRequest =

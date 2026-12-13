@@ -3,6 +3,7 @@ import {
   ensureMp4Extension,
   extractQualityHint,
   isGenericFilename,
+  isHttpUrl,
   normalizeUrlForDedup,
   sanitizeFilename,
   suppressSegmentNoise,
@@ -65,6 +66,7 @@ export interface TabHlsState {
   suppressedChildUrls: Set<string>;
   childToMasters: Map<string, Set<string>>;
   mediaDurations: Map<string, number>;
+  playlistTexts: Map<string, string>;
   harvestedHeaders: Map<string, { referer?: string; headers?: Record<string, string> }>;
 }
 
@@ -503,8 +505,73 @@ export function createTabHlsState(): TabHlsState {
     suppressedChildUrls: new Set<string>(),
     childToMasters: new Map<string, Set<string>>(),
     mediaDurations: new Map<string, number>(),
+    playlistTexts: new Map<string, string>(),
     harvestedHeaders: new Map<string, { referer?: string; headers?: Record<string, string> }>(),
   };
+}
+
+/** Prefers the actual iframe `sender.url` over outer `tab.url` for frame Referer headers. */
+export function resolveFrameReferer(opts: {
+  senderUrl?: string;
+  tabUrl?: string;
+  fallbackTabUrl?: string;
+}): string | undefined {
+  if (opts.senderUrl && isHttpUrl(opts.senderUrl)) return opts.senderUrl;
+  if (opts.tabUrl && isHttpUrl(opts.tabUrl)) return opts.tabUrl;
+  if (opts.fallbackTabUrl && isHttpUrl(opts.fallbackTabUrl)) return opts.fallbackTabUrl;
+  return undefined;
+}
+
+/** Derives `<scheme>://<host>[:port]` Origin from an HTTP(S) Referer URL. */
+export function deriveOriginFromReferer(referer?: string): string | undefined {
+  if (!referer) return undefined;
+  try {
+    const parsed = new URL(referer);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.origin;
+    }
+  } catch {
+    // Ignore invalid Referer URL
+  }
+  return undefined;
+}
+
+function getHeaderCaseInsensitive(
+  headers: Record<string, string> | undefined,
+  targetName: string
+): string | undefined {
+  if (!headers) return undefined;
+  const lowerTarget = targetName.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === lowerTarget && v) {
+      return v;
+    }
+  }
+  return undefined;
+}
+
+/** Ensures `Referer` and derived `Origin` are populated in `requestHeaders` without clobbering existing values. */
+export function withDerivedOriginHeaders(
+  referer?: string,
+  headers?: Record<string, string>
+): Record<string, string> | undefined {
+  const result: Record<string, string> = headers ? { ...headers } : {};
+  const existingReferer = getHeaderCaseInsensitive(result, 'referer');
+  const effectiveReferer = existingReferer || referer;
+
+  if (effectiveReferer && !existingReferer) {
+    result.Referer = effectiveReferer;
+  }
+
+  const existingOrigin = getHeaderCaseInsensitive(result, 'origin');
+  if (!existingOrigin && effectiveReferer) {
+    const derived = deriveOriginFromReferer(effectiveReferer);
+    if (derived) {
+      result.Origin = derived;
+    }
+  }
+
+  return Object.keys(result).length > 0 ? result : undefined;
 }
 
 export function isUrlSuppressedByHlsMaster(state: TabHlsState, canonicalUrl: string): boolean {
@@ -519,17 +586,25 @@ function mergeHeaderMaps(
   return { ...(base ?? {}), ...(extra ?? {}) };
 }
 
-function recordHarvestedHeaders(
+export function recordHarvestedHeaders(
   state: TabHlsState,
   canonicalUrl: string,
   referer?: string,
   headers?: Record<string, string>
 ): void {
   if (!referer && (!headers || Object.keys(headers).length === 0)) return;
+  if (!state.harvestedHeaders.has(canonicalUrl) && state.harvestedHeaders.size >= 500) {
+    const oldest = state.harvestedHeaders.keys().next().value;
+    if (oldest !== undefined) {
+      state.harvestedHeaders.delete(oldest);
+    }
+  }
   const prev = state.harvestedHeaders.get(canonicalUrl);
+  const nextReferer = referer ?? prev?.referer;
+  const merged = withDerivedOriginHeaders(nextReferer, mergeHeaderMaps(prev?.headers, headers));
   state.harvestedHeaders.set(canonicalUrl, {
-    referer: referer ?? prev?.referer,
-    headers: mergeHeaderMaps(prev?.headers, headers),
+    referer: nextReferer,
+    headers: merged,
   });
 }
 
@@ -537,7 +612,8 @@ function recordHarvestedHeaders(
 export function harvestHeadersForSuppressedMedia(
   state: TabHlsState,
   existingMedia: readonly DetectedMedia[],
-  incoming: Pick<DetectedMedia, 'canonicalUrl' | 'referer' | 'requestHeaders'>
+  incoming: Pick<DetectedMedia, 'canonicalUrl' | 'referer' | 'requestHeaders'>,
+  preferIncoming = false
 ): DetectedMedia[] {
   recordHarvestedHeaders(state, incoming.canonicalUrl, incoming.referer, incoming.requestHeaders);
 
@@ -557,10 +633,17 @@ export function harvestHeadersForSuppressedMedia(
 
     if (!matches) return item;
     changed = true;
+    const nextReferer = preferIncoming
+      ? incoming.referer ?? item.referer
+      : item.referer ?? incoming.referer;
+    const merged = mergeHeaderMaps(item.requestHeaders, incoming.requestHeaders);
+    if (preferIncoming && incoming.referer && merged) {
+      merged.Referer = incoming.referer;
+    }
     return {
       ...item,
-      referer: item.referer ?? incoming.referer,
-      requestHeaders: mergeHeaderMaps(item.requestHeaders, incoming.requestHeaders),
+      referer: nextReferer,
+      requestHeaders: withDerivedOriginHeaders(nextReferer, merged),
     };
   });
 
@@ -664,13 +747,21 @@ export function applyHlsMasterToMediaList(opts: {
       masterHeaders?.referer ??
       audioHeaders?.referer ??
       opts.defaultReferer;
-    const requestHeaders = mergeHeaderMaps(
+    const mergedHeaders = mergeHeaderMaps(
       opts.defaultReferer ? { Referer: opts.defaultReferer } : undefined,
       mergeHeaderMaps(
         masterHeaders?.headers,
         mergeHeaderMaps(audioHeaders?.headers, videoHeaders?.headers)
       )
     );
+    if (referer && mergedHeaders) {
+      mergedHeaders.Referer = referer;
+    }
+    const requestHeaders = withDerivedOriginHeaders(referer, mergedHeaders);
+    const playlistText = opts.hlsState.playlistTexts.get(videoCanon);
+    const audioPlaylistText = audioCanon
+      ? opts.hlsState.playlistTexts.get(audioCanon)
+      : undefined;
 
     const durationSeconds = byVideoUrl.get(videoCanon) ?? fallbackMasterDuration;
     const sizeBytes = estimateHlsSizeBytes(durationSeconds, entry.bandwidth);
@@ -694,6 +785,8 @@ export function applyHlsMasterToMediaList(opts: {
       parentMasterUrl: opts.masterUrl,
       referer,
       requestHeaders,
+      playlistText,
+      audioPlaylistText,
       pageTitle: opts.pageTitle,
       tabId: opts.tabId,
       detectedAt: now,
@@ -723,6 +816,13 @@ export function applyHlsMediaPlaylistToMediaList(opts: {
   if (durationSeconds !== undefined) {
     opts.hlsState.mediaDurations.set(mediaCanon, durationSeconds);
   }
+  if (!opts.hlsState.playlistTexts.has(mediaCanon) && opts.hlsState.playlistTexts.size >= 200) {
+    const oldest = opts.hlsState.playlistTexts.keys().next().value;
+    if (oldest !== undefined) {
+      opts.hlsState.playlistTexts.delete(oldest);
+    }
+  }
+  opts.hlsState.playlistTexts.set(mediaCanon, opts.text);
 
   const isSuppressed = isUrlSuppressedByHlsMaster(opts.hlsState, mediaCanon);
   if (isSuppressed) {
@@ -732,17 +832,22 @@ export function applyHlsMediaPlaylistToMediaList(opts: {
         ? normalizeUrlForDedup(item.parentMasterUrl)
         : undefined;
       const itemAudioCanon = item.audioUrl ? normalizeUrlForDedup(item.audioUrl) : undefined;
-      const exactMatch = item.canonicalUrl === mediaCanon || itemAudioCanon === mediaCanon;
+      const exactVideoMatch = item.canonicalUrl === mediaCanon;
+      const exactAudioMatch = itemAudioCanon === mediaCanon;
+      const exactMatch = exactVideoMatch || exactAudioMatch;
       const siblingMatch = itemMasterCanon !== undefined && linkedMasters?.has(itemMasterCanon);
 
       if (!exactMatch && !siblingMatch) return item;
-      if (durationSeconds === undefined) return item;
-      if (siblingMatch && !exactMatch && item.durationSeconds !== undefined) {
+      if (siblingMatch && !exactMatch && (durationSeconds === undefined || item.durationSeconds !== undefined)) {
         return item;
       }
 
       const effectiveDuration =
-        item.canonicalUrl === mediaCanon ? durationSeconds : item.durationSeconds ?? durationSeconds;
+        durationSeconds !== undefined
+          ? exactVideoMatch
+            ? durationSeconds
+            : item.durationSeconds ?? durationSeconds
+          : item.durationSeconds;
       const bw = item.bandwidth ?? bitrateBps;
       const estimatedSize = estimateHlsSizeBytes(effectiveDuration, bw);
 
@@ -752,12 +857,20 @@ export function applyHlsMediaPlaylistToMediaList(opts: {
         bandwidth: bw,
         sizeBytes: estimatedSize ?? item.sizeBytes,
         isEstimatedSize: estimatedSize !== undefined ? true : item.isEstimatedSize,
+        playlistText: exactVideoMatch ? opts.text : item.playlistText,
+        audioPlaylistText: exactAudioMatch ? opts.text : item.audioPlaylistText,
       };
     });
     return updated;
   }
 
   // Standalone media playlist (no master playlist seen yet)
+  const harvested = opts.hlsState.harvestedHeaders.get(mediaCanon);
+  const referer = harvested?.referer ?? opts.defaultReferer;
+  const requestHeaders = withDerivedOriginHeaders(
+    referer,
+    mergeHeaderMaps(referer ? { Referer: referer } : undefined, harvested?.headers)
+  );
   const resolutionLabel = extractQualityHint(opts.url);
   const filename = buildCleanHlsFilename({
     pageTitle: opts.pageTitle,
@@ -781,8 +894,9 @@ export function applyHlsMediaPlaylistToMediaList(opts: {
     resolution: resolutionLabel,
     bandwidth: bitrateBps,
     durationSeconds,
-    referer: opts.defaultReferer,
-    requestHeaders: opts.defaultReferer ? { Referer: opts.defaultReferer } : undefined,
+    referer,
+    requestHeaders,
+    playlistText: opts.text,
     pageTitle: opts.pageTitle,
     tabId: opts.tabId,
     detectedAt: Date.now(),
@@ -792,6 +906,11 @@ export function applyHlsMediaPlaylistToMediaList(opts: {
   let next: DetectedMedia[];
   if (existingIdx >= 0) {
     const prev = opts.existingMedia[existingIdx]!;
+    const mergedReferer = harvested?.referer ?? prev.referer ?? standaloneItem.referer;
+    const mergedHeaders = withDerivedOriginHeaders(
+      mergedReferer,
+      mergeHeaderMaps(prev.requestHeaders, standaloneItem.requestHeaders)
+    );
     next = [...opts.existingMedia];
     next[existingIdx] = {
       ...prev,
@@ -801,8 +920,9 @@ export function applyHlsMediaPlaylistToMediaList(opts: {
       bandwidth: bitrateBps ?? prev.bandwidth,
       sizeBytes: sizeBytes ?? prev.sizeBytes,
       isEstimatedSize: sizeBytes !== undefined ? true : prev.isEstimatedSize,
-      referer: prev.referer ?? standaloneItem.referer,
-      requestHeaders: mergeHeaderMaps(standaloneItem.requestHeaders, prev.requestHeaders),
+      referer: mergedReferer,
+      requestHeaders: mergedHeaders,
+      playlistText: opts.text,
       detectedAt: prev.detectedAt,
     };
   } else {

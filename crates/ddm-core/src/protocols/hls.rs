@@ -166,6 +166,8 @@ pub struct HlsDownloadConfig {
     pub retry_base_delay: Duration,
     pub request: HlsRequestConfig,
     pub progress_callback: Option<HlsProgressCallback>,
+    pub cached_playlist_text: Option<String>,
+    pub cached_audio_playlist_text: Option<String>,
 }
 
 impl HlsDownloadConfig {
@@ -177,6 +179,8 @@ impl HlsDownloadConfig {
             retry_base_delay: Duration::from_millis(400),
             request: HlsRequestConfig::default(),
             progress_callback: None,
+            cached_playlist_text: None,
+            cached_audio_playlist_text: None,
         }
     }
 }
@@ -563,8 +567,7 @@ fn parse_media_playlist(lines: &[&str], base: &Url) -> DdmResult<HlsPlaylist> {
     }))
 }
 
-/// Fetches and parses an HLS `.m3u8` URL.
-pub async fn fetch_playlist(
+async fn fetch_playlist_once(
     client: &reqwest::Client,
     url: &str,
     config: &HlsRequestConfig,
@@ -588,6 +591,56 @@ pub async fn fetch_playlist(
         .map_err(|_| DdmError::Timeout("HLS manifest body read timed out".to_string()))??;
 
     parse_m3u8(&body, &final_url)
+}
+
+async fn fetch_playlist_with_fallback(
+    client: &reqwest::Client,
+    url: &str,
+    config: &HlsRequestConfig,
+) -> DdmResult<(HlsPlaylist, HlsRequestConfig)> {
+    match fetch_playlist_once(client, url, config).await {
+        Ok(pl) => Ok((pl, config.clone())),
+        Err(DdmError::HttpStatus { status: 403 | 404, .. }) => {
+            let effective_referer = config
+                .referer
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    config
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+                        .map(|(_, v)| v.as_str())
+                });
+            if let Some(origin_ref) = effective_referer.and_then(origin_only_referer) {
+                let mut retry_cfg = config.clone();
+                retry_cfg
+                    .headers
+                    .retain(|k, _| !k.eq_ignore_ascii_case("referer"));
+                retry_cfg.referer = Some(origin_ref);
+                let pl = fetch_playlist_once(client, url, &retry_cfg).await?;
+                return Ok((pl, retry_cfg));
+            }
+            fetch_playlist_once(client, url, config)
+                .await
+                .map(|pl| (pl, config.clone()))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Fetches and parses an HLS `.m3u8` URL.
+///
+/// If the initial request returns HTTP 403 or 404 and `referer` contains a path or query,
+/// retries once with an origin-only `Referer: <scheme>://<host>[:port]/`.
+pub async fn fetch_playlist(
+    client: &reqwest::Client,
+    url: &str,
+    config: &HlsRequestConfig,
+) -> DdmResult<HlsPlaylist> {
+    let (playlist, _) = fetch_playlist_with_fallback(client, url, config).await?;
+    Ok(playlist)
 }
 
 /// Inspects an HLS URL and returns unified [`MediaStreamInfo`] for quality selection.
@@ -736,28 +789,65 @@ pub async fn download_hls_url(
     cancel_token: CancellationToken,
 ) -> DdmResult<HlsDownloadResult> {
     let client = build_http_client(&config.request)?;
+    let mut effective_cfg = config.clone();
+
     let target_url = match variant_uri {
         Some(v) => v.to_string(),
-        None => match fetch_playlist(&client, url, &config.request).await? {
-            HlsPlaylist::Master(master) => master
-                .variants
-                .iter()
-                .max_by_key(|v| (v.height.unwrap_or(0), v.bandwidth))
-                .map(|v| v.uri.clone())
-                .ok_or_else(|| {
-                    DdmError::MediaError("HLS master playlist contains no variants".to_string())
-                })?,
-            HlsPlaylist::Media(media) => {
-                return download_hls_playlist(&media, config, cancel_token).await;
+        None => match fetch_playlist_with_fallback(&client, url, &effective_cfg.request).await {
+            Ok((HlsPlaylist::Master(master), req_cfg)) => {
+                effective_cfg.request = req_cfg;
+                master
+                    .variants
+                    .iter()
+                    .max_by_key(|v| (v.height.unwrap_or(0), v.bandwidth))
+                    .map(|v| v.uri.clone())
+                    .ok_or_else(|| {
+                        DdmError::MediaError("HLS master playlist contains no variants".to_string())
+                    })?
             }
+            Ok((HlsPlaylist::Media(media), req_cfg)) => {
+                effective_cfg.request = req_cfg;
+                return download_hls_playlist(&media, &effective_cfg, cancel_token).await;
+            }
+            Err(err @ DdmError::HttpStatus { status: 403 | 404, .. }) => {
+                if let Some(media) =
+                    try_parse_cached_media_playlist(config.cached_playlist_text.as_deref(), url)
+                {
+                    tracing::warn!(
+                        url = %url,
+                        error = %err,
+                        "live HLS playlist fetch rejected; falling back to browser-cached #EXTM3U"
+                    );
+                    return download_hls_playlist(&media, &effective_cfg, cancel_token).await;
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
         },
     };
 
-    match fetch_playlist(&client, &target_url, &config.request).await? {
-        HlsPlaylist::Media(media) => download_hls_playlist(&media, config, cancel_token).await,
-        HlsPlaylist::Master(_) => Err(DdmError::MediaError(format!(
+    match fetch_playlist_with_fallback(&client, &target_url, &effective_cfg.request).await {
+        Ok((HlsPlaylist::Media(media), req_cfg)) => {
+            effective_cfg.request = req_cfg;
+            download_hls_playlist(&media, &effective_cfg, cancel_token).await
+        }
+        Ok((HlsPlaylist::Master(_), _)) => Err(DdmError::MediaError(format!(
             "selected HLS variant {target_url} resolved to another master playlist"
         ))),
+        Err(err @ DdmError::HttpStatus { status: 403 | 404, .. }) => {
+            if let Some(media) =
+                try_parse_cached_media_playlist(config.cached_playlist_text.as_deref(), &target_url)
+            {
+                tracing::warn!(
+                    url = %target_url,
+                    error = %err,
+                    "live HLS variant playlist fetch rejected; falling back to browser-cached #EXTM3U"
+                );
+                return download_hls_playlist(&media, &effective_cfg, cancel_token).await;
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -775,13 +865,35 @@ pub async fn download_hls_tracks(
     }
 
     let client = build_http_client(&base_config.request)?;
+    let mut effective_req = base_config.request.clone();
 
     let (video_playlist, master_audio_url) = if let Some(v_uri) = variant_uri {
-        let media = fetch_media_playlist_strict(&client, v_uri, &base_config.request).await?;
-        (media, None)
+        match fetch_media_playlist_strict_with_cfg(&client, v_uri, &effective_req).await {
+            Ok((media, req_cfg)) => {
+                effective_req = req_cfg;
+                (media, None)
+            }
+            Err(err @ DdmError::HttpStatus { status: 403 | 404, .. }) => {
+                if let Some(media) = try_parse_cached_media_playlist(
+                    base_config.cached_playlist_text.as_deref(),
+                    v_uri,
+                ) {
+                    tracing::warn!(
+                        url = %v_uri,
+                        error = %err,
+                        "live HLS variant playlist fetch rejected; falling back to browser-cached #EXTM3U"
+                    );
+                    (media, None)
+                } else {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
     } else {
-        match fetch_playlist(&client, video_url, &base_config.request).await? {
-            HlsPlaylist::Master(master) => {
+        match fetch_playlist_with_fallback(&client, video_url, &effective_req).await {
+            Ok((HlsPlaylist::Master(master), req_cfg)) => {
+                effective_req = req_cfg;
                 let selected = master
                     .variants
                     .iter()
@@ -796,12 +908,56 @@ pub async fn download_hls_tracks(
                     None
                 };
 
-                let media =
-                    fetch_media_playlist_strict(&client, &selected.uri, &base_config.request)
-                        .await?;
+                let media = match fetch_media_playlist_strict_with_cfg(
+                    &client,
+                    &selected.uri,
+                    &effective_req,
+                )
+                .await
+                {
+                    Ok((media, child_req_cfg)) => {
+                        effective_req = child_req_cfg;
+                        media
+                    }
+                    Err(err @ DdmError::HttpStatus { status: 403 | 404, .. }) => {
+                        if let Some(media) = try_parse_cached_media_playlist(
+                            base_config.cached_playlist_text.as_deref(),
+                            &selected.uri,
+                        ) {
+                            tracing::warn!(
+                                url = %selected.uri,
+                                error = %err,
+                                "live HLS child playlist fetch rejected; falling back to browser-cached #EXTM3U"
+                            );
+                            media
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                };
                 (media, auto_audio)
             }
-            HlsPlaylist::Media(media) => (media, None),
+            Ok((HlsPlaylist::Media(media), req_cfg)) => {
+                effective_req = req_cfg;
+                (media, None)
+            }
+            Err(err @ DdmError::HttpStatus { status: 403 | 404, .. }) => {
+                if let Some(media) = try_parse_cached_media_playlist(
+                    base_config.cached_playlist_text.as_deref(),
+                    video_url,
+                ) {
+                    tracing::warn!(
+                        url = %video_url,
+                        error = %err,
+                        "live HLS playlist fetch rejected; falling back to browser-cached #EXTM3U"
+                    );
+                    (media, None)
+                } else {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
         }
     };
 
@@ -813,15 +969,40 @@ pub async fn download_hls_tracks(
         .filter(|u| u != &video_playlist.base_url);
 
     let audio_playlist = match effective_audio_url {
-        Some(ref aud_url) => Some(fetch_audio_media_playlist(&client, aud_url, &base_config.request).await?),
+        Some(ref aud_url) => {
+            match fetch_audio_media_playlist_with_cfg(&client, aud_url, &effective_req).await {
+                Ok((media, aud_req_cfg)) => {
+                    effective_req = aud_req_cfg;
+                    Some(media)
+                }
+                Err(err @ DdmError::HttpStatus { status: 403 | 404, .. }) => {
+                    if let Some(media) = try_parse_cached_media_playlist(
+                        base_config.cached_audio_playlist_text.as_deref(),
+                        aud_url,
+                    ) {
+                        tracing::warn!(
+                            url = %aud_url,
+                            error = %err,
+                            "live HLS audio playlist fetch rejected; falling back to browser-cached #EXTM3U"
+                        );
+                        Some(media)
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
         None => None,
     };
 
     let mut video_cfg = base_config.clone();
+    video_cfg.request = effective_req.clone();
     video_cfg.temp_dir = base_config.temp_dir.join("video");
 
     if let Some(audio_pl) = audio_playlist {
         let mut audio_cfg = base_config.clone();
+        audio_cfg.request = effective_req;
         audio_cfg.temp_dir = base_config.temp_dir.join("audio");
 
         if let Some(cb) = base_config.progress_callback.clone() {
@@ -904,27 +1085,55 @@ fn select_master_audio_uri(master: &HlsMasterPlaylist, variant: &HlsVariant) -> 
         .filter(|uri| uri != &variant.uri)
 }
 
-async fn fetch_media_playlist_strict(
+fn try_parse_cached_media_playlist(
+    cached_text: Option<&str>,
+    playlist_url: &str,
+) -> Option<HlsMediaPlaylist> {
+    let raw = cached_text?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match parse_m3u8(raw, playlist_url) {
+        Ok(HlsPlaylist::Media(media)) if !media.segments.is_empty() => Some(media),
+        Ok(_) => {
+            tracing::warn!(
+                url = %playlist_url,
+                "cached HLS playlist was not a non-empty media playlist"
+            );
+            None
+        }
+        Err(err) => {
+            tracing::warn!(
+                url = %playlist_url,
+                error = %err,
+                "failed to parse cached HLS playlist fallback"
+            );
+            None
+        }
+    }
+}
+
+async fn fetch_media_playlist_strict_with_cfg(
     client: &reqwest::Client,
     url: &str,
     config: &HlsRequestConfig,
-) -> DdmResult<HlsMediaPlaylist> {
-    match fetch_playlist(client, url, config).await? {
-        HlsPlaylist::Media(media) => Ok(media),
-        HlsPlaylist::Master(_) => Err(DdmError::MediaError(format!(
+) -> DdmResult<(HlsMediaPlaylist, HlsRequestConfig)> {
+    match fetch_playlist_with_fallback(client, url, config).await? {
+        (HlsPlaylist::Media(media), req_cfg) => Ok((media, req_cfg)),
+        (HlsPlaylist::Master(_), _) => Err(DdmError::MediaError(format!(
             "selected HLS variant {url} resolved to another master playlist"
         ))),
     }
 }
 
-async fn fetch_audio_media_playlist(
+async fn fetch_audio_media_playlist_with_cfg(
     client: &reqwest::Client,
     url: &str,
     config: &HlsRequestConfig,
-) -> DdmResult<HlsMediaPlaylist> {
-    match fetch_playlist(client, url, config).await? {
-        HlsPlaylist::Media(media) => Ok(media),
-        HlsPlaylist::Master(master) => {
+) -> DdmResult<(HlsMediaPlaylist, HlsRequestConfig)> {
+    match fetch_playlist_with_fallback(client, url, config).await? {
+        (HlsPlaylist::Media(media), req_cfg) => Ok((media, req_cfg)),
+        (HlsPlaylist::Master(master), req_cfg) => {
             let target = master
                 .media_renditions
                 .iter()
@@ -943,7 +1152,7 @@ async fn fetch_audio_media_playlist(
                         "audio HLS master playlist {url} contains no audio streams"
                     ))
                 })?;
-            fetch_media_playlist_strict(client, &target, config).await
+            fetch_media_playlist_strict_with_cfg(client, &target, &req_cfg).await
         }
     }
 }
@@ -1078,15 +1287,64 @@ pub(crate) fn build_http_client(config: &HlsRequestConfig) -> DdmResult<reqwest:
     Ok(builder.build()?)
 }
 
+pub(crate) fn derive_origin_from_referer(referer: &str) -> Option<String> {
+    let parsed = Url::parse(referer.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let origin = match parsed.port() {
+        Some(port) => format!("{}://{}:{}", parsed.scheme(), host, port),
+        None => format!("{}://{}", parsed.scheme(), host),
+    };
+    Some(origin)
+}
+
+fn origin_only_referer(referer: &str) -> Option<String> {
+    let origin = derive_origin_from_referer(referer)?;
+    let origin_ref = format!("{origin}/");
+    let parsed = Url::parse(referer.trim()).ok()?;
+    let has_extra =
+        parsed.path() != "/" || parsed.query().is_some() || parsed.fragment().is_some();
+    if has_extra && referer.trim() != origin_ref {
+        Some(origin_ref)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn apply_request_headers(
     mut req: reqwest::RequestBuilder,
     config: &HlsRequestConfig,
 ) -> reqwest::RequestBuilder {
-    let header_map = crate::engine::http_client::build_sanitized_header_map(
+    let mut header_map = crate::engine::http_client::build_sanitized_header_map(
         &config.headers,
         config.cookies.as_deref(),
         config.referer.as_deref(),
     );
+    if !header_map.contains_key(reqwest::header::ORIGIN) {
+        let ref_str = config
+            .referer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                header_map
+                    .get(reqwest::header::REFERER)
+                    .and_then(|v| v.to_str().ok())
+            });
+        if let Some(origin) = ref_str.and_then(derive_origin_from_referer) {
+            if let Ok(val) = reqwest::header::HeaderValue::from_str(&origin) {
+                header_map.insert(reqwest::header::ORIGIN, val);
+            }
+        }
+    }
+    if !header_map.contains_key(reqwest::header::ACCEPT) {
+        header_map.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static("*/*"),
+        );
+    }
     for (name, value) in &header_map {
         req = req.header(name, value);
     }
@@ -1182,4 +1440,76 @@ fn parse_attribute_list(input: &str) -> HashMap<String, String> {
     }
 
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derives_origin_and_origin_only_referer() {
+        assert_eq!(
+            derive_origin_from_referer("https://rapidrame.com/embed/123?a=1"),
+            Some("https://rapidrame.com".to_string())
+        );
+        assert_eq!(
+            derive_origin_from_referer("http://player.local:8080/v/42"),
+            Some("http://player.local:8080".to_string())
+        );
+        assert_eq!(derive_origin_from_referer("not a url"), None);
+
+        assert_eq!(
+            origin_only_referer("https://rapidrame.com/embed/123"),
+            Some("https://rapidrame.com/".to_string())
+        );
+        assert_eq!(
+            origin_only_referer("https://rapidrame.com/?q=1"),
+            Some("https://rapidrame.com/".to_string())
+        );
+        assert_eq!(origin_only_referer("https://rapidrame.com/"), None);
+        assert_eq!(origin_only_referer("https://rapidrame.com"), None);
+    }
+
+    #[test]
+    fn apply_request_headers_derives_origin_and_accept() {
+        let client = reqwest::Client::new();
+        let cfg = HlsRequestConfig {
+            referer: Some("https://rapidrame.com/embed/abc".to_string()),
+            ..Default::default()
+        };
+        let req = apply_request_headers(client.get("https://cdn.example.com/seg.ts"), &cfg)
+            .build()
+            .expect("build request");
+
+        assert_eq!(
+            req.headers().get(reqwest::header::REFERER).unwrap(),
+            "https://rapidrame.com/embed/abc"
+        );
+        assert_eq!(
+            req.headers().get(reqwest::header::ORIGIN).unwrap(),
+            "https://rapidrame.com"
+        );
+        assert_eq!(req.headers().get(reqwest::header::ACCEPT).unwrap(), "*/*");
+
+        // Does not overwrite explicit Origin or Accept
+        let mut custom_headers = HashMap::new();
+        custom_headers.insert("Origin".to_string(), "https://custom.origin".to_string());
+        custom_headers.insert("Accept".to_string(), "application/vnd.apple.mpegurl".to_string());
+        let cfg_explicit = HlsRequestConfig {
+            headers: custom_headers,
+            referer: Some("https://rapidrame.com/embed/abc".to_string()),
+            ..Default::default()
+        };
+        let req2 = apply_request_headers(client.get("https://cdn.example.com/seg.ts"), &cfg_explicit)
+            .build()
+            .expect("build explicit request");
+        assert_eq!(
+            req2.headers().get(reqwest::header::ORIGIN).unwrap(),
+            "https://custom.origin"
+        );
+        assert_eq!(
+            req2.headers().get(reqwest::header::ACCEPT).unwrap(),
+            "application/vnd.apple.mpegurl"
+        );
+    }
 }

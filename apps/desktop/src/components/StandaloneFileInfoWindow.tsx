@@ -427,6 +427,10 @@ export function StandaloneFileInfoWindow({
       const req = buildDefaultRequest(trimmedUrl, {
         protocol: explicitProtocol,
         audio_url: payload?.audio_url?.trim() || null,
+        playlist_text: payload?.playlist_text?.trim() ? payload.playlist_text : null,
+        audio_playlist_text: payload?.audio_playlist_text?.trim()
+          ? payload.audio_playlist_text
+          : null,
         filename: finalFilename || null,
         destination_dir: saveDir.trim() || null,
         category_id: categoryId || null,

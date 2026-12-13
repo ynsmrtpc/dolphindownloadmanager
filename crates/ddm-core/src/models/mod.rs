@@ -359,6 +359,10 @@ pub struct NewDownloadRequest {
     pub protocol: Option<Protocol>,
     #[serde(default)]
     pub audio_url: Option<String>,
+    #[serde(default)]
+    pub playlist_text: Option<String>,
+    #[serde(default)]
+    pub audio_playlist_text: Option<String>,
     pub filename: Option<String>,
     pub destination_dir: Option<PathBuf>,
     pub category_id: Option<String>,
@@ -385,6 +389,8 @@ impl NewDownloadRequest {
             url: url.into(),
             protocol: None,
             audio_url: None,
+            playlist_text: None,
+            audio_playlist_text: None,
             filename: None,
             destination_dir: None,
             category_id: None,

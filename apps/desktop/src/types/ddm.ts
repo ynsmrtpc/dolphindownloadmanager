@@ -154,6 +154,8 @@ export interface NewDownloadRequest {
   url: string;
   protocol?: Protocol | null;
   audio_url?: string | null;
+  playlist_text?: string | null;
+  audio_playlist_text?: string | null;
   filename: string | null;
   destination_dir: string | null;
   category_id: string | null;
@@ -292,6 +294,8 @@ export interface BrowserDownloadPayload {
   quality: string | null;
   show_dialog: boolean | null;
   page_title: string | null;
+  playlist_text?: string | null;
+  audio_playlist_text?: string | null;
 }
 
 export interface AppInfoDto {

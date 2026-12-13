@@ -352,6 +352,8 @@ async fn http_bridge_endpoints_cors_and_fallback() {
                 quality: None,
                 show_dialog: None,
                 page_title: None,
+                playlist_text: None,
+                audio_playlist_text: None,
             },
         })
         .await
@@ -399,6 +401,27 @@ fn page_title_derives_sanitized_filename_when_filename_missing() {
     let mut bad = BrowserDownloadPayload::new("https://example.com/file.zip");
     bad.page_title = Some("///..\\\\:".to_string());
     assert_eq!(bad.to_new_download_request().filename, None);
+}
+
+#[test]
+fn browser_payload_propagates_cached_hls_playlist_texts() {
+    let mut payload =
+        BrowserDownloadPayload::new("https://cdn.example.com/hls/sublist_2.txt?s=1");
+    payload.media_type = Some("hls".to_string());
+    payload.audio_url = Some("https://cdn.example.com/hls/sublist_aud1.txt?s=1".to_string());
+    payload.referer = Some("https://rapidrame.example/embed/42".to_string());
+    payload.playlist_text =
+        Some("#EXTM3U\n#EXTINF:4.0,\nseg0.jpg\n#EXT-X-ENDLIST\n".to_string());
+    payload.audio_playlist_text =
+        Some("#EXTM3U\n#EXTINF:4.0,\naud0.txt\n#EXT-X-ENDLIST\n".to_string());
+
+    let json = serde_json::to_string(&payload).unwrap();
+    let parsed: BrowserDownloadPayload = serde_json::from_str(&json).unwrap();
+    let req = parsed.to_new_download_request();
+
+    assert_eq!(req.protocol, Some(ddm_core::Protocol::Hls));
+    assert_eq!(req.playlist_text, payload.playlist_text);
+    assert_eq!(req.audio_playlist_text, payload.audio_playlist_text);
 }
 
 #[tokio::test]

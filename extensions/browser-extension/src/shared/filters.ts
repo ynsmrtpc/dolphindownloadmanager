@@ -965,6 +965,8 @@ export function deduplicateMediaList(
       referer: incoming.referer ?? prev.referer,
       pageTitle: incoming.pageTitle ?? prev.pageTitle,
       requestHeaders: mergedHeaders,
+      playlistText: incoming.playlistText ?? prev.playlistText,
+      audioPlaylistText: incoming.audioPlaylistText ?? prev.audioPlaylistText,
       frameId: incoming.frameId ?? prev.frameId,
       detectedAt: prev.detectedAt,
     };

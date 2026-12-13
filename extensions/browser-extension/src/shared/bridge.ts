@@ -143,6 +143,10 @@ function normalizeDownloadPayload(payload: DownloadPayload): DownloadPayload {
     filename,
     audio_url: payload.audio_url?.trim() || undefined,
     media_type: mediaType,
+    playlist_text: payload.playlist_text?.trim() ? payload.playlist_text : undefined,
+    audio_playlist_text: payload.audio_playlist_text?.trim()
+      ? payload.audio_playlist_text
+      : undefined,
   };
 }
 

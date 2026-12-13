@@ -11,7 +11,8 @@ use ddm_core::protocols::dash::{
 };
 use ddm_core::protocols::ftp::{download_ftp, probe_ftp, FtpOptions};
 use ddm_core::protocols::hls::{
-    download_hls_url, parse_m3u8, HlsDownloadConfig, HlsPlaylist, HlsRequestConfig,
+    download_hls_tracks, download_hls_url, fetch_playlist, parse_m3u8, HlsDownloadConfig,
+    HlsPlaylist, HlsRequestConfig,
 };
 use ddm_core::protocols::{detect_protocol, MediaTrackKind};
 use std::collections::HashMap;
@@ -732,5 +733,214 @@ async fn ffmpeg_detection_and_synthetic_remux() {
         .expect("extract wav");
     assert!(std::fs::metadata(&wav).unwrap().len() > 1000);
 
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn hls_origin_derivation_and_origin_only_referer_retry_on_404() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    let seen_referers = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_origins = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_ref_srv = Arc::clone(&seen_referers);
+    let seen_org_srv = Arc::clone(&seen_origins);
+
+    let server = tokio::spawn(async move {
+        let media = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seen_ref_srv = Arc::clone(&seen_ref_srv);
+            let seen_org_srv = Arc::clone(&seen_org_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = match stream.read(&mut buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let path = req_str
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+                let referer = req_str
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("referer:"))
+                    .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()))
+                    .unwrap_or_default();
+                let origin = req_str
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("origin:"))
+                    .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()))
+                    .unwrap_or_default();
+
+                seen_ref_srv.lock().unwrap().push(referer.clone());
+                seen_org_srv.lock().unwrap().push(origin.clone());
+
+                // Anti-hotlink CDN requires Origin == http://player.example:8443 and origin-only Referer!
+                if origin != "http://player.example:8443" || referer != "http://player.example:8443/" {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+
+                let body = match path {
+                    "/sublist_2.txt" => media.as_bytes().to_vec(),
+                    "/seg0.ts" => b"TS_PAYLOAD_OK".to_vec(),
+                    _ => {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            });
+        }
+    });
+
+    // 1. fetch_playlist retries with origin-only Referer on 404 and derives Origin automatically
+    let req_cfg = HlsRequestConfig {
+        referer: Some("http://player.example:8443/embed/8M1AhsMLqy0".to_string()),
+        ..Default::default()
+    };
+    let client = reqwest::Client::new();
+    let pl = fetch_playlist(&client, &format!("http://{addr}/sublist_2.txt"), &req_cfg)
+        .await
+        .expect("fetch_playlist should succeed after origin-only referer retry");
+    assert!(matches!(pl, HlsPlaylist::Media(ref m) if m.segments.len() == 1));
+
+    let refs = seen_referers.lock().unwrap().clone();
+    assert_eq!(
+        refs,
+        vec![
+            "http://player.example:8443/embed/8M1AhsMLqy0".to_string(),
+            "http://player.example:8443/".to_string(),
+        ]
+    );
+    let orgs = seen_origins.lock().unwrap().clone();
+    assert_eq!(
+        orgs,
+        vec![
+            "http://player.example:8443".to_string(),
+            "http://player.example:8443".to_string(),
+        ]
+    );
+
+    // 2. download_hls_tracks carries the working origin-only Referer through to segments too
+    let temp_dir = temp_test_dir("hls_origin_retry");
+    let mut dl_cfg = HlsDownloadConfig::new(&temp_dir);
+    dl_cfg.max_retries = 0;
+    dl_cfg.request = req_cfg;
+
+    let res = download_hls_tracks(
+        &format!("http://{addr}/sublist_2.txt"),
+        None,
+        None,
+        &dl_cfg,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("download_hls_tracks should succeed with origin-only referer fallback");
+    assert_eq!(res.video.segment_paths.len(), 1);
+    assert_eq!(
+        std::fs::read(&res.video.segment_paths[0]).unwrap(),
+        b"TS_PAYLOAD_OK"
+    );
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn hls_cached_playlist_fallback_when_playlist_returns_404() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = match stream.read(&mut buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let path = req_str
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+                let origin = req_str
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("origin:"))
+                    .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()))
+                    .unwrap_or_default();
+
+                // Playlists ALWAYS return 404 (simulating single-use/strict playlist endpoint),
+                // while segments succeed when iframe Origin is present.
+                if origin != "https://rapidrame.example" {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+
+                let body = match path {
+                    "/hls/v_seg0.jpg" => b"VIDEO_0|".to_vec(),
+                    "/hls/a_seg0.txt" => b"AUDIO_0".to_vec(),
+                    _ => {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            });
+        }
+    });
+
+    let temp_dir = temp_test_dir("hls_cached_fallback");
+    let mut dl_cfg = HlsDownloadConfig::new(&temp_dir);
+    dl_cfg.max_retries = 0;
+    dl_cfg.request.referer = Some("https://rapidrame.example/embed/42".to_string());
+    dl_cfg.cached_playlist_text =
+        Some("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nv_seg0.jpg\n#EXT-X-ENDLIST\n".to_string());
+    dl_cfg.cached_audio_playlist_text =
+        Some("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\na_seg0.txt\n#EXT-X-ENDLIST\n".to_string());
+
+    let dual = download_hls_tracks(
+        &format!("http://{addr}/hls/sublist_2.txt?s=1"),
+        Some(&format!("http://{addr}/hls/sublist_aud1.txt?s=1")),
+        None,
+        &dl_cfg,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("cached #EXTM3U fallback should succeed when playlists return 404");
+
+    assert_eq!(dual.video.segment_paths.len(), 1);
+    assert_eq!(std::fs::read(&dual.video.segment_paths[0]).unwrap(), b"VIDEO_0|");
+    let audio_res = dual.audio.expect("audio download result");
+    assert_eq!(audio_res.segment_paths.len(), 1);
+    assert_eq!(std::fs::read(&audio_res.segment_paths[0]).unwrap(), b"AUDIO_0");
+
+    server.abort();
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

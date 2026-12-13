@@ -1,10 +1,17 @@
 import { describe, expect, test } from 'bun:test';
-import { classifyMediaRequest, deduplicateMediaList, formatBytes, formatDuration } from './filters';
+import {
+  classifyMediaRequest,
+  deduplicateMediaList,
+  formatBytes,
+  formatDuration,
+  normalizeUrlForDedup,
+} from './filters';
 import {
   applyHlsMasterToMediaList,
   applyHlsMediaPlaylistToMediaList,
   buildCleanHlsFilename,
   createTabHlsState,
+  deriveOriginFromReferer,
   estimateHlsSizeBytes,
   harvestHeadersForSuppressedMedia,
   isHlsManifestText,
@@ -13,6 +20,9 @@ import {
   parseHlsAttributes,
   parseHlsMaster,
   parseHlsMediaDuration,
+  recordHarvestedHeaders,
+  resolveFrameReferer,
+  withDerivedOriginHeaders,
 } from './hls_parser';
 import { DetectedMedia } from './types';
 
@@ -316,5 +326,140 @@ describe('sub-playlist suppression & reconciliation', () => {
 
     const deduped = deduplicateMediaList([trItem], enItem);
     expect(deduped).toHaveLength(2);
+  });
+
+  test('prefers iframe sender.url over outer tab.url, derives Origin, and preserves harvested webRequest headers', () => {
+    // 1. Frame referer prefers iframe sender.url over outer page tab.url
+    const iframeReferer = resolveFrameReferer({
+      senderUrl: 'https://rapidrame.com/embed/8M1AhsMLqy0?autoplay=1',
+      tabUrl: 'https://www.hdfilmcehennemi.nl/the-odyssey-izle/',
+      fallbackTabUrl: 'https://www.hdfilmcehennemi.nl/the-odyssey-izle/',
+    });
+    expect(iframeReferer).toBe('https://rapidrame.com/embed/8M1AhsMLqy0?autoplay=1');
+    expect(deriveOriginFromReferer(iframeReferer)).toBe('https://rapidrame.com');
+
+    // Non-HTTP sender.url (e.g., about:blank or extension popup) falls back to tab.url
+    expect(
+      resolveFrameReferer({
+        senderUrl: 'about:blank',
+        tabUrl: 'https://www.hdfilmcehennemi.nl/the-odyssey-izle/',
+      })
+    ).toBe('https://www.hdfilmcehennemi.nl/the-odyssey-izle/');
+
+    // 2. Derived Origin is populated when Referer is known and Origin is missing
+    const derived = withDerivedOriginHeaders('https://rapidrame.com:8443/player/1');
+    expect(derived).toEqual({
+      Referer: 'https://rapidrame.com:8443/player/1',
+      Origin: 'https://rapidrame.com:8443',
+    });
+
+    // 3. webRequest.onSendHeaders harvested headers (iframe Referer/Origin/UA/Auth) are never overwritten by outer tab defaultReferer
+    const hlsState = createTabHlsState();
+    recordHarvestedHeaders(hlsState, normalizeUrlForDedup(RAPIDRAME_MASTER_URL), 'https://rapidrame.com/embed/42', {
+      Referer: 'https://rapidrame.com/embed/42',
+      Origin: 'https://rapidrame.com',
+      'User-Agent': 'CustomBrowser/1.0',
+      Authorization: 'Bearer frame-token',
+    });
+
+    const items = applyHlsMasterToMediaList({
+      tabId: 7,
+      masterUrl: RAPIDRAME_MASTER_URL,
+      text: RAPIDRAME_MASTER_M3U8,
+      pageTitle: 'The Odyssey',
+      existingMedia: [],
+      hlsState,
+      defaultReferer: 'https://www.hdfilmcehennemi.nl/the-odyssey-izle/',
+    });
+
+    expect(items).not.toBeNull();
+    expect(items![0]?.referer).toBe('https://rapidrame.com/embed/42');
+    expect(items![0]?.requestHeaders?.Referer).toBe('https://rapidrame.com/embed/42');
+    expect(items![0]?.requestHeaders?.Origin).toBe('https://rapidrame.com');
+    expect(items![0]?.requestHeaders?.['User-Agent']).toBe('CustomBrowser/1.0');
+    expect(items![0]?.requestHeaders?.Authorization).toBe('Bearer frame-token');
+  });
+
+  test('caches intercepted #EXTM3U video and audio playlists in TabHlsState and propagates playlistText / audioPlaylistText', () => {
+    const videoPlaylist = buildMediaPlaylist(10, 6);
+    const audioPlaylist = '#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\naud_0.jpg\n#EXT-X-ENDLIST\n';
+
+    // Case A: Media playlists arrive AFTER master playlist
+    const hlsStateAfter = createTabHlsState();
+    let media = applyHlsMasterToMediaList({
+      tabId: 3,
+      masterUrl: RAPIDRAME_MASTER_URL,
+      text: RAPIDRAME_MASTER_M3U8,
+      pageTitle: 'The Odyssey',
+      existingMedia: [],
+      hlsState: hlsStateAfter,
+      defaultReferer: 'https://rapidrame.com/embed/42',
+    })!;
+
+    media = applyHlsMediaPlaylistToMediaList({
+      tabId: 3,
+      url: 'https://cdn.rapidrame.example/hls/movie42/sublist_2.txt',
+      text: videoPlaylist,
+      existingMedia: media,
+      hlsState: hlsStateAfter,
+      defaultReferer: 'https://rapidrame.com/embed/42',
+    });
+    media = applyHlsMediaPlaylistToMediaList({
+      tabId: 3,
+      url: 'https://cdn.rapidrame.example/hls/movie42/sublist_aud1.txt',
+      text: audioPlaylist,
+      existingMedia: media,
+      hlsState: hlsStateAfter,
+      defaultReferer: 'https://rapidrame.com/embed/42',
+    });
+
+    const topItem = media.find(
+      (m) =>
+        m.url === 'https://cdn.rapidrame.example/hls/movie42/sublist_2.txt' &&
+        m.audioUrl === 'https://cdn.rapidrame.example/hls/movie42/sublist_aud1.txt'
+    )!;
+    expect(topItem.playlistText).toBe(videoPlaylist);
+    expect(topItem.audioPlaylistText).toBe(audioPlaylist);
+    expect(topItem.requestHeaders?.Origin).toBe('https://rapidrame.com');
+    expect(hlsStateAfter.playlistTexts.get('https://cdn.rapidrame.example/hls/movie42/sublist_2.txt')).toBe(
+      videoPlaylist
+    );
+
+    // Case B: Media playlists arrive BEFORE master playlist
+    const hlsStateBefore = createTabHlsState();
+    const standalone = applyHlsMediaPlaylistToMediaList({
+      tabId: 4,
+      url: 'https://cdn.rapidrame.example/hls/movie42/sublist_2.txt',
+      text: videoPlaylist,
+      existingMedia: [],
+      hlsState: hlsStateBefore,
+      defaultReferer: 'https://rapidrame.com/embed/42',
+    });
+    expect(standalone[0]?.playlistText).toBe(videoPlaylist);
+    expect(standalone[0]?.requestHeaders?.Origin).toBe('https://rapidrame.com');
+
+    const withAudioCached = applyHlsMediaPlaylistToMediaList({
+      tabId: 4,
+      url: 'https://cdn.rapidrame.example/hls/movie42/sublist_aud1.txt',
+      text: audioPlaylist,
+      existingMedia: standalone,
+      hlsState: hlsStateBefore,
+      defaultReferer: 'https://rapidrame.com/embed/42',
+    });
+    const reconciled = applyHlsMasterToMediaList({
+      tabId: 4,
+      masterUrl: RAPIDRAME_MASTER_URL,
+      text: RAPIDRAME_MASTER_M3U8,
+      existingMedia: withAudioCached,
+      hlsState: hlsStateBefore,
+      defaultReferer: 'https://rapidrame.com/embed/42',
+    })!;
+    const reconciledTop = reconciled.find(
+      (m) =>
+        m.url === 'https://cdn.rapidrame.example/hls/movie42/sublist_2.txt' &&
+        m.audioUrl === 'https://cdn.rapidrame.example/hls/movie42/sublist_aud1.txt'
+    )!;
+    expect(reconciledTop.playlistText).toBe(videoPlaylist);
+    expect(reconciledTop.audioPlaylistText).toBe(audioPlaylist);
   });
 });

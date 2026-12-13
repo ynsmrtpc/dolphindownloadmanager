@@ -56,6 +56,10 @@ pub struct BrowserDownloadPayload {
     pub show_dialog: Option<bool>,
     #[serde(default)]
     pub page_title: Option<String>,
+    #[serde(default)]
+    pub playlist_text: Option<String>,
+    #[serde(default)]
+    pub audio_playlist_text: Option<String>,
 }
 
 impl BrowserDownloadPayload {
@@ -73,6 +77,8 @@ impl BrowserDownloadPayload {
             quality: None,
             show_dialog: None,
             page_title: None,
+            playlist_text: None,
+            audio_playlist_text: None,
         }
     }
 
@@ -88,6 +94,16 @@ impl BrowserDownloadPayload {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        req.playlist_text = self
+            .playlist_text
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string);
+        req.audio_playlist_text = self
+            .audio_playlist_text
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
             .map(ToString::to_string);
         let raw_filename = self
             .filename
