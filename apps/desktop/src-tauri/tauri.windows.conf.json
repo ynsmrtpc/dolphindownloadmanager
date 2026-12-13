@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "../../../target/release/ddm-native-host.exe": "ddm-native-host.exe"
+    }
+  }
+}

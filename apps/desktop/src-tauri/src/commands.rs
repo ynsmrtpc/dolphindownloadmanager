@@ -5,7 +5,7 @@ use crate::background::{
     EVENT_GRABBER_ITEM,
 };
 use crate::state::AppState;
-use ddm_ipc::BrowserDownloadPayload;
+use ddm_ipc::{BrowserDownloadPayload, NATIVE_HOST_ID};
 use ddm_core::grabber::{GrabbedFile, GrabberConfig, SiteGrabber};
 use ddm_core::io::{verify_checksum, PositionalFileWriter};
 use ddm_core::protocols::detect_protocol;
@@ -21,8 +21,9 @@ use ddm_core::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 
 const BATCH_PREVIEW_SAMPLE_LIMIT: usize = 10;
@@ -56,6 +57,17 @@ pub struct AppInfoDto {
     pub bridge_running: bool,
     pub ffmpeg_available: bool,
     pub os: String,
+}
+
+/// Browser native-messaging and extension folder status returned by [`get_browser_integration_status`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserIntegrationStatusDto {
+    pub bridge_running: bool,
+    pub http_bridge_addr: String,
+    pub native_host_binary: Option<String>,
+    pub installed_browsers: Vec<String>,
+    pub extension_chrome_dir: Option<String>,
+    pub extension_firefox_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -507,6 +519,37 @@ pub async fn open_download_window(
 }
 
 // =============================================================================
+// Browser Integration
+// =============================================================================
+
+#[tauri::command]
+pub async fn get_browser_integration_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<BrowserIntegrationStatusDto, String> {
+    let resource_dir = app.path().resource_dir().ok();
+    Ok(get_browser_integration_status_impl(
+        &state,
+        resource_dir.as_deref(),
+    ))
+}
+
+#[tauri::command]
+pub async fn install_native_host(
+    app: AppHandle,
+    chrome_extension_ids: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let resource_dir = app.path().resource_dir().ok();
+    install_native_host_impl(resource_dir.as_deref(), &chrome_extension_ids)
+}
+
+#[tauri::command]
+pub async fn open_extension_folder(app: AppHandle, browser: String) -> Result<String, String> {
+    let resource_dir = app.path().resource_dir().ok();
+    open_extension_folder_impl(resource_dir.as_deref(), &browser)
+}
+
+// =============================================================================
 // Testable implementation helpers
 // =============================================================================
 
@@ -766,4 +809,292 @@ pub(crate) fn get_app_info_impl(state: &AppState) -> AppInfoDto {
         ffmpeg_available: state.check_ffmpeg_available(),
         os: std::env::consts::OS.to_string(),
     }
+}
+
+const SUPPORTED_BROWSERS: [&str; 5] = ["chrome", "chromium", "brave", "edge", "firefox"];
+
+pub(crate) fn native_host_manifest_path(
+    browser: &str,
+    home_dir: &Path,
+    local_app_data: Option<&Path>,
+) -> Option<PathBuf> {
+    let filename = format!("{NATIVE_HOST_ID}.json");
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = local_app_data;
+        let app_support = home_dir.join("Library").join("Application Support");
+        let browser_dir = match browser {
+            "chrome" => app_support.join("Google").join("Chrome"),
+            "chromium" => app_support.join("Chromium"),
+            "brave" => app_support.join("BraveSoftware").join("Brave-Browser"),
+            "edge" => app_support.join("Microsoft Edge"),
+            "firefox" => app_support.join("Mozilla"),
+            _ => return None,
+        };
+        Some(browser_dir.join("NativeMessagingHosts").join(filename))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = local_app_data;
+        let path = match browser {
+            "chrome" => home_dir
+                .join(".config")
+                .join("google-chrome")
+                .join("NativeMessagingHosts")
+                .join(filename),
+            "chromium" => home_dir
+                .join(".config")
+                .join("chromium")
+                .join("NativeMessagingHosts")
+                .join(filename),
+            "brave" => home_dir
+                .join(".config")
+                .join("BraveSoftware")
+                .join("Brave-Browser")
+                .join("NativeMessagingHosts")
+                .join(filename),
+            "edge" => home_dir
+                .join(".config")
+                .join("microsoft-edge")
+                .join("NativeMessagingHosts")
+                .join(filename),
+            "firefox" => home_dir
+                .join(".mozilla")
+                .join("native-messaging-hosts")
+                .join(filename),
+            _ => return None,
+        };
+        Some(path)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let base = local_app_data
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| home_dir.join("AppData").join("Local"));
+        if !SUPPORTED_BROWSERS.contains(&browser) {
+            return None;
+        }
+        Some(
+            base.join("DolphinDownloadManager")
+                .join("NativeMessagingHosts")
+                .join(format!("{NATIVE_HOST_ID}.{browser}.json")),
+        )
+    }
+}
+
+pub(crate) fn detect_installed_browsers() -> Vec<String> {
+    let Some(home_dir) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let local_app_data = dirs::data_local_dir();
+    SUPPORTED_BROWSERS
+        .iter()
+        .filter_map(|&browser| {
+            let path = native_host_manifest_path(browser, &home_dir, local_app_data.as_deref())?;
+            if path.is_file() {
+                Some(browser.to_string())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn workspace_root_from_manifest() -> Option<PathBuf> {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()?
+        .parent()?
+        .parent()
+        .map(Path::to_path_buf)
+}
+
+pub(crate) fn locate_native_host_binary(resource_dir: Option<&Path>) -> Option<PathBuf> {
+    let bin_name = if cfg!(target_os = "windows") {
+        "ddm-native-host.exe"
+    } else {
+        "ddm-native-host"
+    };
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join(bin_name));
+            if let Some(contents_dir) = exe_dir.parent() {
+                candidates.push(contents_dir.join("Resources").join(bin_name));
+                candidates.push(contents_dir.join("Resources").join("bin").join(bin_name));
+            }
+        }
+        for ancestor in exe.ancestors().skip(1).take(5) {
+            candidates.push(ancestor.join("target").join("release").join(bin_name));
+            candidates.push(ancestor.join("target").join("debug").join(bin_name));
+        }
+    }
+
+    if let Some(res_dir) = resource_dir {
+        candidates.push(res_dir.join(bin_name));
+        candidates.push(res_dir.join("bin").join(bin_name));
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors().take(4) {
+            candidates.push(ancestor.join("target").join("release").join(bin_name));
+            candidates.push(ancestor.join("target").join("debug").join(bin_name));
+        }
+    }
+
+    if let Some(root) = workspace_root_from_manifest() {
+        candidates.push(root.join("target").join("release").join(bin_name));
+        candidates.push(root.join("target").join("debug").join(bin_name));
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            candidates.push(dir.join(bin_name));
+        }
+    }
+
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+}
+
+pub(crate) fn locate_extension_dir(resource_dir: Option<&Path>, target: &str) -> Option<PathBuf> {
+    let normalized = match target.trim().to_ascii_lowercase().as_str() {
+        "chrome" | "chromium" | "brave" | "edge" => "chrome",
+        "firefox" | "mozilla" => "firefox",
+        _ => return None,
+    };
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Some(res_dir) = resource_dir {
+        candidates.push(res_dir.join("browser-extension").join(normalized));
+        candidates.push(res_dir.join("extensions").join(normalized));
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(6) {
+            candidates.push(
+                ancestor
+                    .join("extensions")
+                    .join("browser-extension")
+                    .join("dist")
+                    .join(normalized),
+            );
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors().take(5) {
+            candidates.push(
+                ancestor
+                    .join("extensions")
+                    .join("browser-extension")
+                    .join("dist")
+                    .join(normalized),
+            );
+        }
+    }
+
+    if let Some(root) = workspace_root_from_manifest() {
+        candidates.push(
+            root.join("extensions")
+                .join("browser-extension")
+                .join("dist")
+                .join(normalized),
+        );
+    }
+
+    candidates
+        .into_iter()
+        .find(|p| p.is_dir())
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+}
+
+pub(crate) fn get_browser_integration_status_impl(
+    state: &AppState,
+    resource_dir: Option<&Path>,
+) -> BrowserIntegrationStatusDto {
+    BrowserIntegrationStatusDto {
+        bridge_running: state.is_bridge_running(),
+        http_bridge_addr: state.current_http_bridge_addr(),
+        native_host_binary: locate_native_host_binary(resource_dir)
+            .map(|p| p.to_string_lossy().into_owned()),
+        installed_browsers: detect_installed_browsers(),
+        extension_chrome_dir: locate_extension_dir(resource_dir, "chrome")
+            .map(|p| p.to_string_lossy().into_owned()),
+        extension_firefox_dir: locate_extension_dir(resource_dir, "firefox")
+            .map(|p| p.to_string_lossy().into_owned()),
+    }
+}
+
+pub(crate) fn install_native_host_impl(
+    resource_dir: Option<&Path>,
+    chrome_extension_ids: &[String],
+) -> Result<Vec<String>, String> {
+    let bin_path = locate_native_host_binary(resource_dir).ok_or_else(|| {
+        "ddm-native-host binary could not be located. Build it with 'cargo build --release -p ddm-native-host'.".to_string()
+    })?;
+
+    let mut cmd = Command::new(&bin_path);
+    cmd.arg("--install");
+    for raw_id in chrome_extension_ids {
+        let trimmed = raw_id.trim();
+        if !trimmed.is_empty() {
+            cmd.arg("--chrome-id").arg(trimmed);
+        }
+    }
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed to run '{}': {e}", bin_path.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim().to_string()
+        } else {
+            stdout.trim().to_string()
+        };
+        return Err(format!(
+            "ddm-native-host --install failed (exit {}): {detail}",
+            output.status
+        ));
+    }
+
+    let installed = detect_installed_browsers();
+    if installed.is_empty() {
+        Ok(SUPPORTED_BROWSERS.iter().map(|b| (*b).to_string()).collect())
+    } else {
+        Ok(installed)
+    }
+}
+
+pub(crate) fn open_extension_folder_impl(
+    resource_dir: Option<&Path>,
+    browser: &str,
+) -> Result<String, String> {
+    let target = match browser.trim().to_ascii_lowercase().as_str() {
+        "chrome" | "chromium" | "brave" | "edge" => "chrome",
+        "firefox" | "mozilla" => "firefox",
+        other => {
+            return Err(format!(
+                "unsupported browser '{other}' (expected 'chrome' or 'firefox')"
+            ))
+        }
+    };
+
+    let dir = locate_extension_dir(resource_dir, target).ok_or_else(|| {
+        format!(
+            "built extension folder for '{target}' not found (expected extensions/browser-extension/dist/{target})"
+        )
+    })?;
+
+    open_path(&dir)?;
+    Ok(dir.to_string_lossy().into_owned())
 }

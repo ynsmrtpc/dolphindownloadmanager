@@ -3,7 +3,10 @@ import { createRoot } from "react-dom/client";
 import App from "./App";
 import { StandaloneFileInfoWindow } from "./components/StandaloneFileInfoWindow";
 import { StandaloneProgressWindow } from "./components/StandaloneProgressWindow";
+import { initWindowTheme } from "./utils/theme";
 import "./index.css";
+
+initWindowTheme();
 
 interface ErrorBoundaryState {
   error: Error | null;
@@ -33,21 +36,21 @@ class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryStat
   render() {
     if (this.state.error) {
       return (
-        <div className="flex h-screen w-screen items-center justify-center bg-[#0b1120] p-6 text-slate-100">
-          <div className="w-full max-w-lg rounded-xl border border-rose-500/40 bg-slate-900/90 p-6 shadow-2xl">
-            <h1 className="text-lg font-semibold text-rose-400">
+        <div className="flex h-screen w-screen items-center justify-center bg-[var(--bg-canvas)] p-6 text-[var(--text-primary)]">
+          <div className="w-full max-w-lg rounded-lg border border-[var(--border-control)] bg-[var(--bg-surface)] p-6 shadow-xl">
+            <h1 className="text-base font-semibold text-[var(--status-danger)]">
               Dolphin Download Manager — Runtime Error
             </h1>
-            <p className="mt-2 text-sm text-slate-300">
+            <p className="mt-2 text-xs text-[var(--text-secondary)]">
               The interface encountered an unexpected error while rendering.
             </p>
-            <pre className="mt-4 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-slate-950 p-3 text-xs text-rose-300">
+            <pre className="mt-4 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] p-3 font-mono text-xs text-[var(--status-danger)]">
               {formatErrorDetails(this.state.error)}
             </pre>
             <button
               type="button"
               onClick={() => window.location.reload()}
-              className="mt-4 rounded-lg bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-500"
+              className="mt-4 rounded-md bg-[var(--accent-solid)] px-4 py-1.5 text-xs font-medium text-white transition hover:bg-[var(--accent-solid-hover)]"
             >
               Reload Window
             </button>

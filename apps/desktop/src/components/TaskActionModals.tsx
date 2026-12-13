@@ -35,7 +35,7 @@ export function ChecksumVerifyModal({
   return (
     <ModalShell
       title={`${dict.checksumModal.title} — ${task.filename}`}
-      icon={<ShieldCheck className="h-4.5 w-4.5" />}
+      icon={<ShieldCheck className="h-4 w-4" />}
       maxWidthClass="max-w-md"
       onClose={onClose}
       footer={
@@ -43,7 +43,7 @@ export function ChecksumVerifyModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border border-slate-300 px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            className="h-8 rounded-md border border-[var(--border-control)] bg-[var(--bg-surface)] px-3.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
           >
             {dict.checksumModal.close}
           </button>
@@ -51,7 +51,7 @@ export function ChecksumVerifyModal({
             type="button"
             disabled={!expectedHex.trim() || checking}
             onClick={handleVerify}
-            className="rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-40"
+            className="h-8 rounded-md bg-[var(--accent-solid)] px-3.5 text-xs font-medium text-white hover:bg-[var(--accent-solid-hover)] disabled:opacity-40"
           >
             {dict.checksumModal.verify}
           </button>
@@ -60,13 +60,13 @@ export function ChecksumVerifyModal({
     >
       <div className="space-y-3">
         <div>
-          <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+          <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
             {dict.checksumModal.algo}
           </label>
           <select
             value={algo}
             onChange={(e) => setAlgo(e.target.value as ChecksumAlgo)}
-            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs uppercase dark:border-slate-700 dark:bg-slate-950"
+            className="ddm-input uppercase"
           >
             <option value="sha256">SHA-256</option>
             <option value="sha1">SHA-1</option>
@@ -75,7 +75,7 @@ export function ChecksumVerifyModal({
         </div>
 
         <div>
-          <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+          <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
             {dict.checksumModal.expectedHex}
           </label>
           <input
@@ -86,16 +86,16 @@ export function ChecksumVerifyModal({
               setExpectedHex(e.target.value);
               setResult(null);
             }}
-            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+            className="ddm-input font-mono text-[11px]"
           />
         </div>
 
         {result !== null && (
           <div
-            className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium ${
+            className={`flex items-center gap-2 rounded-md border px-3 py-2 text-xs font-medium ${
               result
-                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300"
-                : "border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300"
+                ? "border-[var(--status-success)]/30 bg-[var(--status-success-bg)] text-[var(--status-success)]"
+                : "border-[var(--status-danger)]/30 bg-[var(--status-danger-bg)] text-[var(--status-danger)]"
             }`}
           >
             {result ? (
@@ -144,7 +144,7 @@ export function TaskSpeedLimitModal({
   return (
     <ModalShell
       title={`${dict.taskSpeedModal.title} — ${task.filename}`}
-      icon={<Gauge className="h-4.5 w-4.5" />}
+      icon={<Gauge className="h-4 w-4" />}
       maxWidthClass="max-w-sm"
       onClose={onClose}
       footer={
@@ -152,14 +152,14 @@ export function TaskSpeedLimitModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border border-slate-300 px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            className="h-8 rounded-md border border-[var(--border-control)] bg-[var(--bg-surface)] px-3.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
           >
             {dict.taskSpeedModal.cancel}
           </button>
           <button
             type="button"
             onClick={handleApply}
-            className="rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
+            className="h-8 rounded-md bg-[var(--accent-solid)] px-3.5 text-xs font-medium text-white hover:bg-[var(--accent-solid-hover)]"
           >
             {dict.taskSpeedModal.apply}
           </button>
@@ -167,7 +167,7 @@ export function TaskSpeedLimitModal({
       }
     >
       <div>
-        <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+        <label className="mb-1.5 block text-[11px] font-medium text-[var(--text-secondary)]">
           {dict.taskSpeedModal.limitLabel}
         </label>
         <input
@@ -180,7 +180,7 @@ export function TaskSpeedLimitModal({
             if (e.key === "Enter") handleApply();
           }}
           placeholder="2048"
-          className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+          className="ddm-input tabular-nums"
         />
       </div>
     </ModalShell>

@@ -23,30 +23,18 @@ import type {
   UiTheme,
 } from "../types/ddm";
 import { isActiveStatus } from "../utils/format";
-
-const THEME_STORAGE_KEY = "ddm_ui_theme";
-const LANG_STORAGE_KEY = "ddm_ui_lang";
-
-function getInitialTheme(): UiTheme {
-  if (typeof window === "undefined") return "dark";
-  const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-  return saved === "light" ? "light" : "dark";
-}
+import {
+  applyThemeToDocument,
+  initWindowTheme,
+  LANG_STORAGE_KEY,
+  persistTheme,
+  readStoredTheme,
+} from "../utils/theme";
 
 function getInitialLang(): UiLang {
   if (typeof window === "undefined") return "tr";
   const saved = window.localStorage.getItem(LANG_STORAGE_KEY);
   return saved === "en" ? "en" : "tr";
-}
-
-function applyThemeToDom(theme: UiTheme) {
-  if (typeof document === "undefined") return;
-  const root = document.documentElement;
-  if (theme === "dark") {
-    root.classList.add("dark");
-  } else {
-    root.classList.remove("dark");
-  }
 }
 
 export interface GrabberState {
@@ -144,8 +132,8 @@ interface DdmStore {
   handleDownloadEvent: (event: DownloadEvent) => void;
 }
 
-const initialTheme = getInitialTheme();
-applyThemeToDom(initialTheme);
+const initialTheme = readStoredTheme();
+applyThemeToDocument(initialTheme);
 
 export const useDdmStore = create<DdmStore>((set, get) => ({
   initialized: false,
@@ -225,6 +213,20 @@ export const useDdmStore = create<DdmStore>((set, get) => ({
       }),
     );
 
+    unlisteners.push(
+      await ddmApi.listenOpenAddModal(() => {
+        get().openModal({ type: "add_download" });
+      }),
+    );
+
+    unlisteners.push(
+      initWindowTheme((theme) => {
+        if (get().theme !== theme) {
+          set({ theme });
+        }
+      }),
+    );
+
     // 500ms global throughput sampler for StatusBar sparkline
     const sparkTimer = window.setInterval(() => {
       const state = get();
@@ -276,10 +278,7 @@ export const useDdmStore = create<DdmStore>((set, get) => ({
   },
 
   setTheme: (theme) => {
-    applyThemeToDom(theme);
-    if (typeof window !== "undefined") {
-      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
-    }
+    persistTheme(theme);
     set({ theme });
   },
 

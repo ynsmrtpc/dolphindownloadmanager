@@ -1,13 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  Captions,
   Clock,
-  Download,
   FileDown,
-  Folder,
   Loader2,
   Play,
-  ShieldCheck,
   X,
 } from "lucide-react";
 import { closeCurrentWindow, ddmApi } from "../api/tauri";
@@ -26,6 +22,8 @@ import {
   getExtension,
   inferCategoryId,
 } from "../utils/format";
+import { initWindowTheme } from "../utils/theme";
+import { DolphinLogo } from "./ui/DolphinLogo";
 
 function getSavedLang(): UiLang {
   if (typeof window === "undefined") return "tr";
@@ -39,7 +37,13 @@ function isYtdlpUrl(rawUrl: string): boolean {
     const host = u.hostname.toLowerCase().replace(/^(www\.|m\.)/, "");
     const path = u.pathname.toLowerCase();
     if (host === "youtube.com") {
-      return path === "/watch" || path.startsWith("/watch/") || path.startsWith("/shorts/") || path === "/shorts" || path.startsWith("/live/");
+      return (
+        path === "/watch" ||
+        path.startsWith("/watch/") ||
+        path.startsWith("/shorts/") ||
+        path === "/shorts" ||
+        path.startsWith("/live/")
+      );
     }
     if (host === "music.youtube.com") {
       return path === "/watch" || path.startsWith("/watch/");
@@ -247,6 +251,11 @@ export function StandaloneFileInfoWindow({
   const [includeSubtitles, setIncludeSubtitles] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+
+  // Sync light/dark theme with Main Window
+  useEffect(() => {
+    return initWindowTheme();
+  }, []);
 
   // Load pending browser payload + metadata
   useEffect(() => {
@@ -469,27 +478,29 @@ export function StandaloneFileInfoWindow({
 
   if (loading) {
     return (
-      <div className="flex h-screen w-screen flex-col items-center justify-center bg-[#0b1120] text-slate-200">
-        <Loader2 className="h-6 w-6 animate-spin text-sky-400" />
-        <p className="mt-2.5 text-xs text-slate-400">{dict.fileInfoWindow.loading}</p>
+      <div className="flex h-screen w-screen flex-col items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+        <Loader2 className="h-5 w-5 animate-spin text-[var(--accent-fg)]" />
+        <p className="mt-2.5 text-xs text-[var(--text-muted)]">
+          {dict.fileInfoWindow.loading}
+        </p>
       </div>
     );
   }
 
   if (!payload) {
     return (
-      <div className="flex h-screen w-screen flex-col items-center justify-center bg-[#0b1120] p-6 text-center text-slate-200">
-        <FileDown className="h-8 w-8 text-slate-500" />
-        <h1 className="mt-3 text-sm font-semibold text-slate-100">
+      <div className="flex h-screen w-screen flex-col items-center justify-center bg-[var(--bg-canvas)] p-6 text-center text-[var(--text-primary)]">
+        <FileDown className="h-7 w-7 text-[var(--text-muted)]" />
+        <h1 className="mt-3 text-sm font-semibold text-[var(--text-primary)]">
           {dict.fileInfoWindow.missingTitle}
         </h1>
-        <p className="mt-1 max-w-xs text-xs text-slate-400">
+        <p className="mt-1 max-w-xs text-xs text-[var(--text-muted)]">
           {dict.fileInfoWindow.missingDesc}
         </p>
         <button
           type="button"
           onClick={() => void closeCurrentWindow()}
-          className="mt-4 rounded-lg border border-slate-700 bg-slate-800 px-4 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+          className="mt-4 h-8 rounded-md border border-[var(--border-control)] bg-[var(--bg-surface)] px-4 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-surface-hover)]"
         >
           {dict.fileInfoWindow.close}
         </button>
@@ -497,45 +508,28 @@ export function StandaloneFileInfoWindow({
     );
   }
 
+  const sourceChipText = payload.quality
+    ? `${protocolLabel} · ${payload.quality}`
+    : protocolLabel;
+
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#0b1120] text-slate-100 select-none">
-      {/* Classic IDM Header Strip */}
-      <header className="flex items-center justify-between border-b border-slate-800 bg-slate-900/90 px-4 py-2.5">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-sky-500/15 text-sky-400">
-            <Download className="h-4 w-4" />
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)] select-none">
+      {/* Clean Header (h-11) with max 2 restrained chips */}
+      <header className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-sidebar)] px-4">
+        <div className="flex items-center gap-2">
+          <div className="flex h-[26px] w-[26px] items-center justify-center rounded-md bg-[var(--accent-subtle)] text-[var(--accent-fg)]">
+            <DolphinLogo className="h-4 w-4" />
           </div>
-          <div>
-            <h1 className="text-xs font-semibold text-slate-100">
-              {dict.fileInfoWindow.headerTitle}
-            </h1>
-            <p className="text-[10px] text-slate-400">Dolphin Download Manager</p>
-          </div>
+          <h1 className="text-[13px] font-semibold text-[var(--text-primary)]">
+            {dict.fileInfoWindow.headerTitle}
+          </h1>
         </div>
 
         <div className="flex items-center gap-1.5">
-          <span className="rounded-md border border-sky-500/30 bg-sky-500/15 px-2 py-0.5 text-[10px] font-bold tracking-wider text-sky-300 uppercase">
-            {protocolLabel}
+          <span className="rounded border border-[var(--accent-border)] bg-[var(--accent-subtle)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent-fg)]">
+            {sourceChipText}
           </span>
-          {hasAudioTrack && (
-            <span className="rounded-md border border-emerald-500/30 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
-              {protocolLabel === "HLS"
-                ? dict.fileInfoWindow.audioBadgeHls
-                : dict.fileInfoWindow.audioBadgeVideo}
-            </span>
-          )}
-          {subtitleCount > 0 && (
-            <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-300">
-              <Captions className="h-3 w-3" />
-              {dict.fileInfoWindow.subtitleBadge.replace("{count}", String(subtitleCount))}
-            </span>
-          )}
-          {payload.quality && (
-            <span className="rounded-md border border-violet-500/30 bg-violet-500/15 px-2 py-0.5 text-[10px] font-bold text-violet-300">
-              {payload.quality}
-            </span>
-          )}
-          <span className="rounded-md border border-slate-700 bg-slate-800/80 px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-200">
+          <span className="rounded border border-[var(--border-control)] bg-[var(--bg-surface)] px-2 py-0.5 tabular-nums text-[10px] font-medium text-[var(--text-secondary)]">
             {probing ? "..." : formatBytes(probeInfo?.total_size)}
           </span>
         </div>
@@ -547,70 +541,75 @@ export function StandaloneFileInfoWindow({
           e.preventDefault();
           void handleSubmit(true);
         }}
-        className="flex min-h-0 flex-1 flex-col justify-between overflow-y-auto p-4"
+        className="flex min-h-0 flex-1 flex-col justify-between overflow-y-auto px-4 py-3.5"
       >
-        <div className="space-y-3">
-          {/* URL */}
+        <div className="space-y-2.5">
+          {/* URL + Clean Inline Metadata Line */}
           <div>
-            <label className="mb-1 block text-[11px] font-medium text-slate-400">
+            <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
               {dict.fileInfoWindow.urlLabel}
             </label>
             <input
               type="url"
               value={url}
               onChange={(e) => setUrl(e.target.value)}
-              className="w-full rounded-lg border border-slate-700/80 bg-slate-900 px-3 py-1.5 font-mono text-[11px] text-slate-200 outline-none focus:border-sky-500"
+              className="ddm-input font-mono text-[11px]"
             />
-          </div>
 
-          {/* Probe / File Size / Resume Status Strip */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-2 text-[11px]">
-            {probing ? (
-              <span className="inline-flex items-center gap-1.5 text-sky-400">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                {dict.fileInfoWindow.probing}
-              </span>
-            ) : probeInfo ? (
-              <>
-                <div className="flex items-center gap-3">
-                  <span className="text-slate-400">
-                    {dict.fileInfoWindow.fileSizeLabel}:{" "}
-                    <strong className="font-mono text-slate-100">
-                      {formatBytes(probeInfo.total_size)}
-                    </strong>
-                  </span>
-                  {probeInfo.content_type && (
-                    <span className="max-w-[180px] truncate text-slate-500">
-                      {probeInfo.content_type}
-                    </span>
-                  )}
-                </div>
-                <span
-                  className={`inline-flex items-center gap-1 font-medium ${
-                    probeInfo.supports_range ? "text-emerald-400" : "text-amber-400"
-                  }`}
-                >
-                  <ShieldCheck className="h-3.5 w-3.5" />
-                  {probeInfo.supports_range
-                    ? dict.fileInfoWindow.resumableYes
-                    : dict.fileInfoWindow.resumableNo}
+            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--text-muted)]">
+              {probing ? (
+                <span className="inline-flex items-center gap-1 text-[var(--accent-fg)]">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  {dict.fileInfoWindow.probing}
                 </span>
-              </>
-            ) : probeError ? (
-              <span className="text-amber-400">{dict.fileInfoWindow.probeFailed}</span>
-            ) : isYtdlpMode ? (
-              <span className="text-sky-300">{dict.fileInfoWindow.ytdlpReady}</span>
-            ) : (
-              <span className="text-slate-400">
-                {dict.fileInfoWindow.protocolLabel}: {protocolLabel}
-              </span>
-            )}
+              ) : probeInfo ? (
+                <>
+                  <span className="tabular-nums">
+                    {formatBytes(probeInfo.total_size)}
+                  </span>
+                  <span>·</span>
+                  <span
+                    className={
+                      probeInfo.supports_range
+                        ? "text-[var(--status-success)]"
+                        : "text-[var(--status-warning)]"
+                    }
+                  >
+                    {probeInfo.supports_range
+                      ? dict.fileInfoWindow.resumableYes
+                      : dict.fileInfoWindow.resumableNo}
+                  </span>
+                </>
+              ) : probeError ? (
+                <span className="text-[var(--status-warning)]">
+                  {dict.fileInfoWindow.probeFailed}
+                </span>
+              ) : isYtdlpMode ? (
+                <span>{dict.fileInfoWindow.ytdlpReady}</span>
+              ) : (
+                <span>
+                  {dict.fileInfoWindow.protocolLabel}: {protocolLabel}
+                </span>
+              )}
+
+              {hasAudioTrack && (
+                <>
+                  <span>·</span>
+                  <span className="text-[var(--accent-fg)]">
+                    {protocolLabel === "HLS"
+                      ? dict.fileInfoWindow.audioBadgeHls
+                      : dict.fileInfoWindow.audioBadgeVideo}{" "}
+                    ({dict.fileInfoWindow.audioAttachedNote})
+                  </span>
+                </>
+              )}
+            </div>
           </div>
 
           {/* File Name + Category */}
           <div className="grid grid-cols-3 gap-2.5">
             <div className="col-span-2">
-              <label className="mb-1 block text-[11px] font-medium text-slate-400">
+              <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
                 {dict.fileInfoWindow.filenameLabel}
               </label>
               <input
@@ -620,18 +619,18 @@ export function StandaloneFileInfoWindow({
                   setFilename(e.target.value);
                   setFilenameEdited(true);
                 }}
-                className="w-full rounded-lg border border-slate-700/80 bg-slate-900 px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-sky-500"
+                className="ddm-input"
               />
             </div>
 
             <div>
-              <label className="mb-1 block text-[11px] font-medium text-slate-400">
+              <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
                 {dict.fileInfoWindow.categoryLabel}
               </label>
               <select
                 value={categoryId}
                 onChange={(e) => handleCategoryChange(e.target.value)}
-                className="w-full rounded-lg border border-slate-700/80 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-sky-500"
+                className="ddm-input"
               >
                 {categories.map((c) => (
                   <option key={c.id} value={c.id}>
@@ -644,8 +643,7 @@ export function StandaloneFileInfoWindow({
 
           {/* Save To Path */}
           <div>
-            <label className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-slate-400">
-              <Folder className="h-3 w-3 text-amber-400" />
+            <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
               {dict.fileInfoWindow.saveToLabel}
             </label>
             <input
@@ -655,16 +653,18 @@ export function StandaloneFileInfoWindow({
                 setSaveDir(e.target.value);
                 setSaveDirEdited(true);
               }}
-              className="w-full rounded-lg border border-slate-700/80 bg-slate-900 px-3 py-1.5 font-mono text-[11px] text-slate-200 outline-none focus:border-sky-500"
+              className="ddm-input font-mono text-[11px]"
             />
           </div>
 
           {/* Connections (1-32) & Queue */}
           <div className="grid grid-cols-3 items-center gap-3">
             <div className="col-span-2">
-              <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-400">
+              <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-[var(--text-secondary)]">
                 <span>{dict.fileInfoWindow.connectionsLabel}</span>
-                <span className="font-mono font-bold text-sky-400">{maxSegments}</span>
+                <span className="tabular-nums font-semibold text-[var(--accent-fg)]">
+                  {maxSegments}
+                </span>
               </div>
               <input
                 type="range"
@@ -672,18 +672,18 @@ export function StandaloneFileInfoWindow({
                 max={32}
                 value={maxSegments}
                 onChange={(e) => setMaxSegments(Number(e.target.value))}
-                className="w-full accent-sky-500"
+                className="ddm-range"
               />
             </div>
 
             <div>
-              <label className="mb-1 block text-[11px] font-medium text-slate-400">
+              <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
                 {dict.fileInfoWindow.queueLabel}
               </label>
               <select
                 value={queueId}
                 onChange={(e) => setQueueId(e.target.value)}
-                className="w-full rounded-lg border border-slate-700/80 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-sky-500"
+                className="ddm-input"
               >
                 {queues.map((q) => (
                   <option key={q.id} value={q.id}>
@@ -694,55 +694,54 @@ export function StandaloneFileInfoWindow({
             </div>
           </div>
 
-          {(payload.cookies || payload.referer) && (
-            <p className="text-[10px] text-emerald-400/90">
-              • {dict.fileInfoWindow.browserHeadersAttached}
-            </p>
-          )}
-          {hasAudioTrack && (
-            <p className="text-[10px] text-sky-300/90">
-              • {dict.fileInfoWindow.audioAttachedNote}
-            </p>
-          )}
+          {/* Calm Neutral Subtitle Opt-In Row */}
           {subtitleCount > 0 && (
-            <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
-              <input
-                type="checkbox"
-                checked={includeSubtitles}
-                onChange={(e) => setIncludeSubtitles(e.target.checked)}
-                className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 text-sky-500 accent-sky-500"
-              />
-              <span>
-                {dict.fileInfoWindow.includeSubtitles}
-                {subtitleTracks.some((s) => s.language || s.label) && (
-                  <span className="ml-1.5 text-[10px] text-amber-300/80">
-                    (
-                    {subtitleTracks
-                      .map((s) => s.label || s.language)
-                      .filter(Boolean)
-                      .slice(0, 3)
-                      .join(", ")}
-                    {subtitleTracks.length > 3 ? "…" : ""})
-                  </span>
+            <label className="flex cursor-pointer items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] px-3 py-2 text-[11px] text-[var(--text-primary)]">
+              <span className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={includeSubtitles}
+                  onChange={(e) => setIncludeSubtitles(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded accent-[var(--accent-solid)]"
+                />
+                <span>
+                  {dict.fileInfoWindow.includeSubtitles}
+                  {subtitleTracks.some((s) => s.language || s.label) && (
+                    <span className="ml-1.5 text-[10px] text-[var(--text-muted)]">
+                      (
+                      {subtitleTracks
+                        .map((s) => s.label || s.language)
+                        .filter(Boolean)
+                        .slice(0, 3)
+                        .join(", ")}
+                      {subtitleTracks.length > 3 ? "…" : ""})
+                    </span>
+                  )}
+                </span>
+              </span>
+              <span className="shrink-0 rounded border border-[var(--border-control)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                {dict.fileInfoWindow.subtitleBadge.replace(
+                  "{count}",
+                  String(subtitleCount),
                 )}
               </span>
             </label>
           )}
 
           {submitError && (
-            <div className="rounded-lg border border-rose-500/40 bg-rose-950/50 px-3 py-1.5 text-[11px] text-rose-300">
+            <div className="rounded-md border border-[var(--status-danger)]/30 bg-[var(--status-danger-bg)] px-3 py-1.5 text-[11px] text-[var(--status-danger)]">
               {submitError}
             </div>
           )}
         </div>
 
-        {/* 3 Clear IDM Buttons */}
-        <footer className="mt-4 flex items-center justify-end gap-2 border-t border-slate-800 pt-3">
+        {/* Aligned Footer */}
+        <footer className="mt-3 flex shrink-0 items-center justify-end gap-2 border-t border-[var(--border-hairline)] pt-3">
           <button
             type="button"
             disabled={submitting}
             onClick={() => void closeCurrentWindow()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-3.5 py-1.5 text-xs font-medium text-slate-300 transition hover:bg-slate-800 disabled:opacity-40"
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--border-control)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
           >
             <X className="h-3.5 w-3.5" />
             {dict.fileInfoWindow.cancel}
@@ -752,7 +751,7 @@ export function StandaloneFileInfoWindow({
             type="button"
             disabled={!url.trim() || submitting}
             onClick={() => void handleSubmit(false)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3.5 py-1.5 text-xs font-semibold text-sky-300 transition hover:bg-sky-500/20 disabled:opacity-40"
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--border-control)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-surface-hover)] disabled:opacity-40"
           >
             <Clock className="h-3.5 w-3.5" />
             {dict.fileInfoWindow.downloadLater}
@@ -761,7 +760,7 @@ export function StandaloneFileInfoWindow({
           <button
             type="submit"
             disabled={!url.trim() || submitting}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:bg-sky-500 disabled:opacity-40"
+            className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--accent-solid)] px-3.5 text-xs font-medium text-white transition hover:bg-[var(--accent-solid-hover)] disabled:opacity-40"
           >
             {submitting ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />

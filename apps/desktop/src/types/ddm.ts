@@ -317,6 +317,15 @@ export interface AppInfoDto {
   os: string;
 }
 
+export interface BrowserIntegrationStatusDto {
+  bridge_running: boolean;
+  http_bridge_addr: string;
+  native_host_binary: string | null;
+  installed_browsers: string[];
+  extension_chrome_dir: string | null;
+  extension_firefox_dir: string | null;
+}
+
 // UI-specific state types
 export type UiTheme = "dark" | "light";
 export type UiLang = "tr" | "en";

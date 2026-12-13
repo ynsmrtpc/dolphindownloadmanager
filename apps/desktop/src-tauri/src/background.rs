@@ -144,12 +144,12 @@ pub fn open_file_info_window(app_handle: &AppHandle, token: &str) {
     let url = WebviewUrl::App(format!("index.html?window=file-info&token={token}").into());
     match WebviewWindowBuilder::new(app_handle, &label, url)
         .title("İndirme Dosya Bilgisi — Dolphin Download Manager")
-        .inner_size(580.0, 410.0)
-        .min_inner_size(520.0, 360.0)
+        .inner_size(520.0, 360.0)
+        .min_inner_size(480.0, 330.0)
         .center()
         .focused(true)
         .resizable(true)
-        .background_color(Color(0x0b, 0x11, 0x20, 0xff))
+        .background_color(Color(0x11, 0x13, 0x16, 0xff))
         .build()
     {
         Ok(win) => {
@@ -180,12 +180,12 @@ pub fn open_progress_window(app_handle: &AppHandle, task_id: &str, filename: &st
     let url = WebviewUrl::App(format!("index.html?window=progress&taskId={task_id}").into());
     match WebviewWindowBuilder::new(app_handle, &label, url)
         .title(format!("{display_name} — Dolphin Download Manager"))
-        .inner_size(640.0, 480.0)
-        .min_inner_size(560.0, 420.0)
+        .inner_size(500.0, 268.0)
+        .min_inner_size(440.0, 248.0)
         .center()
         .focused(true)
         .resizable(true)
-        .background_color(Color(0x0b, 0x11, 0x20, 0xff))
+        .background_color(Color(0x11, 0x13, 0x16, 0xff))
         .build()
     {
         Ok(win) => {

@@ -84,6 +84,9 @@ pub fn run() {
             commands::get_app_info,
             commands::take_pending_browser_download,
             commands::open_download_window,
+            commands::get_browser_integration_status,
+            commands::install_native_host,
+            commands::open_extension_folder,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -106,10 +109,13 @@ mod tests {
     };
     use crate::commands::{
         add_batch_downloads_impl, cancel_download_impl, delete_category_impl, delete_queue_impl,
-        export_url_list_impl, get_app_info_impl, get_download_impl, import_url_list_impl,
-        list_downloads_impl, preview_batch_wildcard_impl, save_category_impl, save_queue_impl,
-        save_settings_impl, take_pending_browser_download_impl, verify_download_checksum_impl,
-        AppInfoDto, BatchPreviewDto, GrabberDonePayload, GrabberItemPayload, ProbeInfoDto,
+        export_url_list_impl, get_app_info_impl, get_browser_integration_status_impl,
+        get_download_impl, import_url_list_impl, list_downloads_impl, locate_extension_dir,
+        locate_native_host_binary, native_host_manifest_path, open_extension_folder_impl,
+        preview_batch_wildcard_impl, save_category_impl, save_queue_impl, save_settings_impl,
+        take_pending_browser_download_impl, verify_download_checksum_impl, AppInfoDto,
+        BatchPreviewDto, BrowserIntegrationStatusDto, GrabberDonePayload, GrabberItemPayload,
+        ProbeInfoDto,
     };
     use crate::state::{AppState, EngineQueueExecutor};
     use chrono::Utc;
@@ -376,5 +382,56 @@ mod tests {
 
         let second = take_pending_browser_download_impl(&state, "tok123").await;
         assert!(second.is_none());
+    }
+
+    #[tokio::test]
+    async fn browser_integration_status_and_paths_work() {
+        let state = AppState::new_in_memory().unwrap();
+        let status = get_browser_integration_status_impl(&state, None);
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["bridge_running"], false);
+        assert_eq!(json["http_bridge_addr"], status.http_bridge_addr);
+        assert!(json["installed_browsers"].is_array());
+
+        let dto = BrowserIntegrationStatusDto {
+            bridge_running: true,
+            http_bridge_addr: "127.0.0.1:17420".into(),
+            native_host_binary: Some("/usr/local/bin/ddm-native-host".into()),
+            installed_browsers: vec!["chrome".into(), "firefox".into()],
+            extension_chrome_dir: Some("/tmp/chrome".into()),
+            extension_firefox_dir: Some("/tmp/firefox".into()),
+        };
+        let dto_json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(dto_json["installed_browsers"][0], "chrome");
+        assert_eq!(dto_json["extension_firefox_dir"], "/tmp/firefox");
+
+        let home = PathBuf::from("/tmp/ddm_home_test");
+        assert!(native_host_manifest_path("chrome", &home, None)
+            .unwrap()
+            .to_string_lossy()
+            .contains("com.dolphin.downloadmanager"));
+        assert!(native_host_manifest_path("unknown", &home, None).is_none());
+
+        // Extension and native-host resource_dir fallback lookup
+        let temp_res = std::env::temp_dir().join(format!("ddm_res_test_{}", Uuid::new_v4()));
+        let chrome_res = temp_res.join("browser-extension").join("chrome");
+        std::fs::create_dir_all(&chrome_res).unwrap();
+        assert_eq!(
+            locate_extension_dir(Some(&temp_res), "chrome").unwrap(),
+            std::fs::canonicalize(&chrome_res).unwrap()
+        );
+        assert!(locate_extension_dir(Some(&temp_res), "invalid").is_none());
+        assert!(open_extension_folder_impl(Some(&temp_res), "invalid").is_err());
+
+        let bin_name = if cfg!(target_os = "windows") {
+            "ddm-native-host.exe"
+        } else {
+            "ddm-native-host"
+        };
+        let temp_bin = temp_res.join(bin_name);
+        std::fs::write(&temp_bin, b"stub").unwrap();
+        assert!(locate_native_host_binary(Some(&temp_res)).is_some());
+
+        let _ = std::fs::remove_dir_all(&temp_res);
     }
 }

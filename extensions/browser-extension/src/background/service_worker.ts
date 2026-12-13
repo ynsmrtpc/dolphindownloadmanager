@@ -213,7 +213,7 @@ async function updateTabBadge(tabId: number, count: number): Promise<void> {
     if (count > 0 && chrome.action.setBadgeBackgroundColor) {
       await chrome.action.setBadgeBackgroundColor({
         tabId,
-        color: '#0284c7',
+        color: '#0e6f8e',
       });
     }
   } catch {

@@ -18,7 +18,7 @@
         "height": 740,
         "minWidth": 840,
         "minHeight": 540,
-        "backgroundColor": "#0b1120"
+        "backgroundColor": "#111316"
       }
     ],
     "security": {
@@ -29,7 +29,20 @@
     "active": true,
     "targets": "all",
     "icon": [
-      "icons/icon.png"
-    ]
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "../../../extensions/browser-extension/dist/chrome/**/*": "browser-extension/chrome/",
+      "../../../extensions/browser-extension/dist/firefox/**/*": "browser-extension/firefox/"
+    },
+    "category": "Utility",
+    "shortDescription": "Cross-platform high-speed download manager",
+    "macOS": {
+      "minimumSystemVersion": "12.0"
+    }
   }
 }

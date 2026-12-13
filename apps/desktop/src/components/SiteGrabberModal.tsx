@@ -102,7 +102,7 @@ export function SiteGrabberModal({ onClose }: { onClose: () => void }) {
   return (
     <ModalShell
       title={dict.grabberModal.title}
-      icon={<Globe className="h-4.5 w-4.5" />}
+      icon={<Globe className="h-4 w-4" />}
       maxWidthClass="max-w-4xl"
       onClose={() => {
         if (grabber.running) cancelSiteGrab();
@@ -110,12 +110,14 @@ export function SiteGrabberModal({ onClose }: { onClose: () => void }) {
       }}
       footer={
         <div className="flex w-full items-center justify-between">
-          <span className="text-xs text-slate-500 dark:text-slate-400">
+          <span className="tabular-nums text-xs text-[var(--text-muted)]">
             {interpolate(dict.grabberModal.foundCount, {
               count: grabber.items.length,
             })}
             {grabber.error && (
-              <span className="ml-2 text-rose-500">• {grabber.error}</span>
+              <span className="ml-2 text-[var(--status-danger)]">
+                · {grabber.error}
+              </span>
             )}
           </span>
           <div className="flex items-center gap-2">
@@ -125,7 +127,7 @@ export function SiteGrabberModal({ onClose }: { onClose: () => void }) {
                 if (grabber.running) cancelSiteGrab();
                 onClose();
               }}
-              className="rounded-lg border border-slate-300 px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              className="h-8 rounded-md border border-[var(--border-control)] bg-[var(--bg-surface)] px-3.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
             >
               {dict.batchModal.close}
             </button>
@@ -133,36 +135,40 @@ export function SiteGrabberModal({ onClose }: { onClose: () => void }) {
               type="button"
               disabled={selectedUrls.length === 0}
               onClick={handleDownloadSelected}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-40"
+              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--accent-solid)] px-3.5 text-xs font-medium text-white hover:bg-[var(--accent-solid-hover)] disabled:opacity-40"
             >
               <Download className="h-3.5 w-3.5" />
-              {interpolate(dict.grabberModal.downloadSelected, {
-                count: selectedUrls.length,
-              })}
+              <span className="tabular-nums">
+                {interpolate(dict.grabberModal.downloadSelected, {
+                  count: selectedUrls.length,
+                })}
+              </span>
             </button>
           </div>
         </div>
       }
     >
-      <div className="space-y-4">
+      <div className="space-y-3.5">
         {/* Crawl Form */}
-        <div className="grid gap-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 md:grid-cols-12 dark:border-slate-800 dark:bg-slate-950/70">
+        <div className="grid gap-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] p-3 md:grid-cols-12">
           <div className="md:col-span-7">
-            <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+            <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
               {dict.grabberModal.startUrl}
             </label>
             <input
               type="url"
               value={startUrl}
               onChange={(e) => setStartUrl(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+              className="ddm-input font-mono text-[11px]"
             />
           </div>
 
           <div className="md:col-span-3">
-            <div className="mb-1 flex items-center justify-between text-xs font-medium text-slate-700 dark:text-slate-300">
+            <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-[var(--text-secondary)]">
               <span>{dict.grabberModal.maxDepth}</span>
-              <span className="font-mono font-bold text-sky-500">{maxDepth}</span>
+              <span className="tabular-nums font-semibold text-[var(--accent-fg)]">
+                {maxDepth}
+              </span>
             </div>
             <input
               type="range"
@@ -170,7 +176,7 @@ export function SiteGrabberModal({ onClose }: { onClose: () => void }) {
               max={5}
               value={maxDepth}
               onChange={(e) => setMaxDepth(Number(e.target.value))}
-              className="mt-1.5 w-full accent-sky-500"
+              className="ddm-range mt-1.5"
             />
           </div>
 
@@ -179,7 +185,7 @@ export function SiteGrabberModal({ onClose }: { onClose: () => void }) {
               <button
                 type="button"
                 onClick={cancelSiteGrab}
-                className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500"
+                className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md bg-[var(--status-danger)] px-3 text-xs font-medium text-white hover:opacity-90"
               >
                 <Square className="h-3.5 w-3.5 fill-current" />
                 {dict.grabberModal.stopCrawl}
@@ -188,7 +194,7 @@ export function SiteGrabberModal({ onClose }: { onClose: () => void }) {
               <button
                 type="button"
                 onClick={handleStartCrawl}
-                className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
+                className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md bg-[var(--accent-solid)] px-3 text-xs font-medium text-white hover:bg-[var(--accent-solid-hover)]"
               >
                 <Play className="h-3.5 w-3.5 fill-current" />
                 {dict.grabberModal.startCrawl}
@@ -196,14 +202,13 @@ export function SiteGrabberModal({ onClose }: { onClose: () => void }) {
             )}
           </div>
 
-          {/* Checkboxes */}
-          <div className="flex flex-wrap gap-4 text-xs text-slate-700 md:col-span-12 dark:text-slate-300">
+          <div className="flex flex-wrap gap-4 text-xs text-[var(--text-secondary)] md:col-span-12">
             <label className="flex items-center gap-1.5">
               <input
                 type="checkbox"
                 checked={sameDomainOnly}
                 onChange={(e) => setSameDomainOnly(e.target.checked)}
-                className="accent-sky-500"
+                className="accent-[var(--accent-solid)]"
               />
               {dict.grabberModal.sameDomain}
             </label>
@@ -212,7 +217,7 @@ export function SiteGrabberModal({ onClose }: { onClose: () => void }) {
                 type="checkbox"
                 checked={includeSubdomains}
                 onChange={(e) => setIncludeSubdomains(e.target.checked)}
-                className="accent-sky-500"
+                className="accent-[var(--accent-solid)]"
               />
               {dict.grabberModal.includeSubdomains}
             </label>
@@ -221,16 +226,15 @@ export function SiteGrabberModal({ onClose }: { onClose: () => void }) {
                 type="checkbox"
                 checked={preserveDirs}
                 onChange={(e) => setPreserveDirs(e.target.checked)}
-                className="accent-sky-500"
+                className="accent-[var(--accent-solid)]"
               />
               {dict.grabberModal.preserveDirs}
             </label>
           </div>
 
-          {/* Extension Presets & Custom */}
           <div className="space-y-2 md:col-span-8">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] font-medium text-slate-500">
+              <span className="text-[11px] font-medium text-[var(--text-muted)]">
                 {dict.grabberModal.presets}:
               </span>
               <PresetBtn
@@ -263,12 +267,12 @@ export function SiteGrabberModal({ onClose }: { onClose: () => void }) {
               value={extText}
               onChange={(e) => setExtText(e.target.value)}
               placeholder={dict.grabberModal.customExt}
-              className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+              className="ddm-input font-mono text-[11px]"
             />
           </div>
 
           <div className="md:col-span-4">
-            <label className="mb-1 block text-[11px] text-slate-500 dark:text-slate-400">
+            <label className="mb-1 block text-[11px] text-[var(--text-muted)]">
               {dict.grabberModal.excludeRegex}
             </label>
             <textarea
@@ -276,7 +280,7 @@ export function SiteGrabberModal({ onClose }: { onClose: () => void }) {
               value={excludeText}
               onChange={(e) => setExcludeText(e.target.value)}
               placeholder="thumbnail|ads"
-              className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+              className="ddm-textarea font-mono text-[11px]"
             />
           </div>
         </div>
@@ -284,33 +288,31 @@ export function SiteGrabberModal({ onClose }: { onClose: () => void }) {
         {/* Results Toolbar */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="relative flex-1 sm:max-w-xs">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
             <input
               type="text"
               value={resultFilter}
               onChange={(e) => setResultFilter(e.target.value)}
               placeholder={dict.grabberModal.filterResults}
-              className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-xs dark:border-slate-700 dark:bg-slate-950"
+              className="ddm-input pl-8"
             />
           </div>
 
           <div className="flex items-center gap-2 text-xs">
             {grabber.running && (
-              <span className="inline-flex items-center gap-1.5 text-sky-500">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              </span>
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-fg)]" />
             )}
             <button
               type="button"
               onClick={() => setSelectedUrls(filteredItems.map((i) => i.url))}
-              className="rounded-md border border-slate-300 px-2.5 py-1 text-xs hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+              className="h-8 rounded-md border border-[var(--border-control)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
             >
               {dict.grabberModal.selectAll}
             </button>
             <button
               type="button"
               onClick={() => setSelectedUrls([])}
-              className="rounded-md border border-slate-300 px-2.5 py-1 text-xs hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+              className="h-8 rounded-md border border-[var(--border-control)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
             >
               {dict.grabberModal.deselectAll}
             </button>
@@ -318,14 +320,14 @@ export function SiteGrabberModal({ onClose }: { onClose: () => void }) {
         </div>
 
         {/* Live Discovered Files List */}
-        <div className="max-h-64 overflow-auto rounded-xl border border-slate-200 dark:border-slate-800">
+        <div className="max-h-64 overflow-auto rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
           {filteredItems.length === 0 ? (
-            <div className="p-8 text-center text-xs text-slate-400">
+            <div className="p-8 text-center text-xs text-[var(--text-muted)]">
               {dict.grabberModal.noResults}
             </div>
           ) : (
             <table className="w-full text-left text-xs">
-              <thead className="sticky top-0 bg-slate-100 text-[10px] font-semibold text-slate-500 uppercase dark:bg-slate-900 dark:text-slate-400">
+              <thead className="sticky top-0 border-b border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] text-[10px] font-medium text-[var(--text-muted)]">
                 <tr>
                   <th className="w-8 px-3 py-2">
                     <input
@@ -339,7 +341,7 @@ export function SiteGrabberModal({ onClose }: { onClose: () => void }) {
                           e.target.checked ? filteredItems.map((i) => i.url) : [],
                         )
                       }
-                      className="accent-sky-500"
+                      className="accent-[var(--accent-solid)]"
                     />
                   </th>
                   <th className="px-3 py-2">{dict.grabberModal.colFile}</th>
@@ -349,7 +351,7 @@ export function SiteGrabberModal({ onClose }: { onClose: () => void }) {
                   <th className="px-3 py-2">{dict.grabberModal.colSource}</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-900">
+              <tbody className="divide-y divide-[var(--border-hairline)]">
                 {filteredItems.map((item) => {
                   const checked = selectedUrls.includes(item.url);
                   return (
@@ -358,8 +360,8 @@ export function SiteGrabberModal({ onClose }: { onClose: () => void }) {
                       onClick={() => toggleUrl(item.url)}
                       className={`cursor-pointer transition ${
                         checked
-                          ? "bg-sky-500/10"
-                          : "hover:bg-slate-50 dark:hover:bg-slate-900/50"
+                          ? "bg-[var(--accent-subtle)]"
+                          : "hover:bg-[var(--bg-surface-hover)]"
                       }`}
                     >
                       <td className="px-3 py-2">
@@ -367,27 +369,27 @@ export function SiteGrabberModal({ onClose }: { onClose: () => void }) {
                           type="checkbox"
                           checked={checked}
                           onChange={() => {}}
-                          className="accent-sky-500"
+                          className="accent-[var(--accent-solid)]"
                         />
                       </td>
                       <td className="max-w-xs px-3 py-2">
-                        <div className="truncate font-medium text-slate-800 dark:text-slate-100">
+                        <div className="truncate font-medium text-[var(--text-primary)]">
                           {item.filename}
                         </div>
-                        <div className="truncate text-[10px] text-slate-400">
+                        <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
                           {item.url}
                         </div>
                       </td>
-                      <td className="px-3 py-2 font-mono text-[11px] uppercase text-slate-500">
+                      <td className="px-3 py-2 font-mono text-[11px] uppercase text-[var(--text-secondary)]">
                         {item.extension ?? "—"}
                       </td>
-                      <td className="px-3 py-2 text-right font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                      <td className="px-3 py-2 text-right tabular-nums text-[11px] text-[var(--text-secondary)]">
                         {formatBytes(item.size_bytes)}
                       </td>
-                      <td className="px-3 py-2 text-right font-mono text-[11px] text-slate-500">
+                      <td className="px-3 py-2 text-right tabular-nums text-[11px] text-[var(--text-muted)]">
                         {item.depth}
                       </td>
-                      <td className="px-3 py-2 font-mono text-[10px] text-slate-400">
+                      <td className="px-3 py-2 font-mono text-[10px] text-[var(--text-muted)]">
                         &lt;{item.source_tag}&gt;
                       </td>
                     </tr>
@@ -407,7 +409,7 @@ function PresetBtn({ label, onClick }: { label: string; onClick: () => void }) {
     <button
       type="button"
       onClick={onClick}
-      className="rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:border-sky-500 hover:text-sky-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:text-sky-400"
+      className="rounded border border-[var(--border-control)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--accent-border)] hover:text-[var(--accent-fg)]"
     >
       {label}
     </button>

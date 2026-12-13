@@ -1,27 +1,30 @@
 import type { TranslationDict } from "../../i18n";
 import type { DownloadStatus, SegmentStatus } from "../../types/ddm";
 
-const STATUS_STYLES: Record<DownloadStatus, string> = {
-  pending:
-    "bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700",
-  queued:
-    "bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/60 dark:text-indigo-300 dark:border-indigo-800/60",
-  connecting:
-    "bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-800/60",
-  downloading:
-    "bg-sky-500/15 text-sky-600 border-sky-500/30 dark:bg-sky-500/20 dark:text-sky-300 dark:border-sky-500/40",
-  paused:
-    "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/50",
-  merging:
-    "bg-cyan-50 text-cyan-700 border-cyan-200 dark:bg-cyan-950/50 dark:text-cyan-300 dark:border-cyan-800/50",
-  verifying:
-    "bg-violet-50 text-violet-700 border-violet-200 dark:bg-violet-950/50 dark:text-violet-300 dark:border-violet-800/50",
-  completed:
-    "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/50",
-  failed:
-    "bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800/50",
-  cancelled:
-    "bg-zinc-100 text-zinc-500 border-zinc-200 dark:bg-zinc-800 dark:text-zinc-400 dark:border-zinc-700",
+const STATUS_DOTS: Record<DownloadStatus, string> = {
+  pending: "bg-[var(--text-faint)]",
+  queued: "bg-[var(--text-faint)]",
+  connecting: "bg-[var(--accent-solid)]",
+  downloading: "bg-[var(--accent-solid)]",
+  paused: "bg-[var(--status-warning)]",
+  merging: "bg-[var(--accent-fg)]",
+  verifying: "bg-[var(--accent-fg)]",
+  completed: "bg-[var(--status-success)]",
+  failed: "bg-[var(--status-danger)]",
+  cancelled: "bg-[var(--text-faint)]",
+};
+
+const STATUS_TEXT: Record<DownloadStatus, string> = {
+  pending: "text-[var(--text-muted)]",
+  queued: "text-[var(--text-secondary)]",
+  connecting: "text-[var(--accent-fg)]",
+  downloading: "text-[var(--accent-fg)]",
+  paused: "text-[var(--status-warning)]",
+  merging: "text-[var(--accent-fg)]",
+  verifying: "text-[var(--accent-fg)]",
+  completed: "text-[var(--status-success)]",
+  failed: "text-[var(--status-danger)]",
+  cancelled: "text-[var(--text-muted)]",
 };
 
 export function StatusBadge({
@@ -33,12 +36,10 @@ export function StatusBadge({
 }) {
   return (
     <span
-      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium leading-tight ${STATUS_STYLES[status]}`}
+      className={`inline-flex items-center gap-1.5 text-[11px] font-medium leading-tight ${STATUS_TEXT[status]}`}
     >
-      {status === "downloading" && (
-        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" />
-      )}
-      {dict.status[status]}
+      <span className={`h-1.5 w-1.5 rounded-full ${STATUS_DOTS[status]}`} />
+      <span>{dict.status[status]}</span>
     </span>
   );
 }
@@ -52,11 +53,11 @@ const SEG_LABELS: Record<SegmentStatus, keyof TranslationDict["status"]> = {
 };
 
 const SEG_STYLES: Record<SegmentStatus, string> = {
-  pending: "text-slate-400",
-  active: "text-sky-500 dark:text-sky-400 font-medium",
-  paused: "text-amber-500 dark:text-amber-400",
-  completed: "text-emerald-500 dark:text-emerald-400",
-  failed: "text-rose-500 dark:text-rose-400",
+  pending: "text-[var(--text-muted)]",
+  active: "text-[var(--accent-fg)] font-medium",
+  paused: "text-[var(--status-warning)]",
+  completed: "text-[var(--status-success)]",
+  failed: "text-[var(--status-danger)]",
 };
 
 export function SegmentStatusLabel({
@@ -66,5 +67,5 @@ export function SegmentStatusLabel({
   status: SegmentStatus;
   dict: TranslationDict;
 }) {
-  return <span className={`text-xs ${SEG_STYLES[status]}`}>{dict.status[SEG_LABELS[status]]}</span>;
+  return <span className={`text-[11px] ${SEG_STYLES[status]}`}>{dict.status[SEG_LABELS[status]]}</span>;
 }

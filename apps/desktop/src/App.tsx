@@ -45,19 +45,20 @@ export function App() {
   }, [init]);
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      <Toolbar />
-
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <Sidebar />
-        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          <DownloadTable />
-        </main>
+        <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          <Toolbar />
+          <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <DownloadTable />
+          </main>
+        </div>
       </div>
 
       <StatusBar />
 
-      {/* Signature Live Multi-Segment Download Dialog */}
+      {/* Live Multi-Segment Download Dialog (Preview Fallback) */}
       <ProgressDialog />
 
       {/* Feature Modals */}

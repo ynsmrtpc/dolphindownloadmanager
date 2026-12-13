@@ -22,8 +22,11 @@ A fast, cross-platform download manager built in Rust, Tauri v2, React 19, and T
   - MV3 extension (`extensions/browser-extension`) for Chrome/Chromium/Brave/Edge and Firefox with automatic download interception, `Alt`/`Ctrl`/`Shift` bypass key, domain exclusions, right-click context menus, and a floating video/HLS/DASH media panel.
   - Communicates via `ddm-native-host` (`com.dolphin.downloadmanager` over 4-byte LE stdio -> Unix socket / Windows Named Pipe) with automatic fallback to the localhost HTTP bridge (`http://127.0.0.1:17420`).
 - **Tauri v2 Desktop App & `ddm` CLI**:
-  - Desktop UI (`apps/desktop`) with React 19, Tailwind CSS v4, Zustand, live multi-segment progress bar, throughput sparklines, Dark/Light themes, Turkish (`tr`) / English (`en`) localization, system tray, and clipboard URL monitoring.
+  - Desktop UI (`apps/desktop`) with React 19, Tailwind CSS v4, Zustand, **Harbor Slate & Maritime Petrol** design system (Porcelain Light & Obsidian Graphite Dark themes synced across main, standalone progress, and file-info windows), custom Dolphin brand logo & macOS/Windows/Linux icons, Turkish (`tr`) / English (`en`) localization, system tray, and clipboard URL monitoring.
   - Full-featured CLI (`ddm`) sharing the same SQLite WAL database and `ddm-core` engine.
+- **1-Click Browser Integration & Reproducible Installers**:
+  - Built-in **Browser Integration** setup tab (`Ayarlar -> Tarayıcı Entegrasyonu`) with live bridge & Native Messaging diagnostics, 1-click `Native Host Kur` (`ddm-native-host --install`), and `Eklenti Klasörünü Göster` opening the bundled extension folder directly.
+  - Reproducible local macOS `.app` + `.dmg` delivery packaging via `./scripts/build-release.sh` and automated cross-platform GitHub Releases (`.dmg`, `.msi`/`.exe`, `.AppImage`/`.deb`, and zipped browser extensions) via `.github/workflows/release.yml`.
 
 ---
 
@@ -40,7 +43,10 @@ dolphindownloadmanager/
 │   └── desktop/           # Tauri v2 desktop app (React 19 + Vite + Tailwind CSS v4 frontend & `src-tauri` backend)
 ├── extensions/
 │   └── browser-extension/ # Chrome & Firefox MV3 browser extension + Bun build/test suite
-└── scripts/               # Native Messaging installer helpers (macOS/Linux .sh & Windows .ps1)
+├── assets/
+│   └── brand/             # Master Dolphin logo & generated icon assets
+├── scripts/               # Reproducible release packager (`build-release.sh`) & Native Messaging installers
+└── .github/workflows/     # Cross-platform CI & tagged release workflow (`release.yml`)
 ```
 
 ---
@@ -96,10 +102,38 @@ Release binaries are written to:
 To launch the desktop app in development mode (Vite HMR + Tauri):
 ```bash
 cd apps/desktop
-cargo tauri dev
-# Or build an OS installer bundle (.dmg/.app on macOS, .deb/.AppImage on Linux):
-cargo tauri build
+bun install
+bunx tauri dev
 ```
+
+#### Build Full macOS Delivery Package (`.app`, `.dmg`, Extension & Helper Script)
+
+Run the reproducible packager on macOS:
+```bash
+./scripts/build-release.sh
+```
+This tests & builds the browser extension, desktop UI, `ddm` CLI, `ddm-native-host`, and `Dolphin Download Manager.app` + `.dmg`, then assembles `dist-release/` with:
+- `Dolphin Download Manager.dmg` & `Dolphin Download Manager.app` (with bundled `ddm-native-host` & `browser-extension/` resources)
+- `browser-extension/chrome/` & `browser-extension/firefox/`
+- `ddm` & `ddm-native-host` binaries
+- `Tarayici-Eklentisini-Kur.command` (double-click macOS helper to install Native Messaging & open extension folder) and `KURULUM.txt`
+
+#### Build OS Installers Manually (macOS / Linux / Windows)
+
+```bash
+# 1. Build browser extension & desktop frontend first (bundled into app resources)
+(cd extensions/browser-extension && bun install && bun run build)
+(cd apps/desktop && bun install && bun run build)
+
+# 2. Build Native Host binary so Tauri bundles it into app resources
+cargo build --release -p ddm-native-host
+
+# 3. Build OS installer (.dmg/.app on macOS, .AppImage/.deb on Linux, .msi/.exe on Windows)
+cd apps/desktop
+bunx tauri build
+```
+
+Tagged pushes (`v*`) also trigger `.github/workflows/release.yml` to build and attach **macOS (`.dmg`)**, **Windows (`.msi` / `.exe`)**, **Linux (`.AppImage` / `.deb`)**, CLI/host archives, and zipped browser extensions automatically.
 
 #### Windows (PowerShell)
 
@@ -121,8 +155,12 @@ Release binaries are written to:
 
 For an `.msi` / NSIS installer bundle:
 ```powershell
+# Ensure browser extension and ddm-native-host.exe are built before bundling
+Set-Location extensions\browser-extension; bun install; bun run build; Set-Location ..\..
+cargo build --release -p ddm-native-host
 Set-Location apps\desktop
-cargo tauri build
+bun install
+bunx tauri build
 ```
 
 ---
@@ -181,7 +219,17 @@ This generates:
 
 ---
 
-### 4. Install the Native Messaging Host
+### 4. 1-Click Browser Integration & Native Messaging Host
+
+You can configure browser integration in any of three ways:
+
+1. **Inside Dolphin Download Manager (Recommended)**:
+   - Open **Ayarlar / Settings -> Tarayıcı Entegrasyonu**.
+   - Click **Native Host Kur** (optionally add your unpacked Chrome/Brave/Edge Extension ID).
+   - Click **Eklenti Klasörünü Göster** to reveal the bundled `chrome` or `firefox` extension directory.
+2. **macOS Double-Click Helper (`dist-release/Tarayici-Eklentisini-Kur.command`)**:
+   - Registers Native Messaging manifests for Chrome, Chromium, Brave, Edge, and Firefox, opens Finder to `browser-extension/chrome`, and guides you through loading the unpacked extension.
+3. **CLI / Scripts**:
 
 Installing the Native Messaging manifest registers `com.dolphin.downloadmanager` with your installed browsers so the extension can communicate directly with DDM over stdio -> local IPC socket (falling back automatically to `http://127.0.0.1:17420` whenever the Desktop app is running).
 

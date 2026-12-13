@@ -1,25 +1,28 @@
 import { useEffect, useState } from "react";
 import {
-  Activity,
   AlertCircle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  File,
   FolderOpen,
   Gauge,
   Loader2,
   Pause,
   Play,
-  ShieldCheck,
+  RefreshCw,
   X,
-  XCircle,
 } from "lucide-react";
 import {
   closeCurrentWindow,
   ddmApi,
+  resizeCurrentWindow,
   setCurrentWindowTitle,
 } from "../api/tauri";
 import { getDict } from "../i18n";
 import type {
   DownloadTask,
+  PostAction,
   SegmentProgress,
   TaskProgressSnapshot,
   UiLang,
@@ -31,30 +34,30 @@ import {
   isActiveStatus,
   joinPath,
 } from "../utils/format";
-import { SegmentStatusLabel, StatusBadge } from "./ui/StatusBadge";
-
-const SEGMENT_COLORS = [
-  "bg-sky-500",
-  "bg-cyan-400",
-  "bg-indigo-500",
-  "bg-teal-400",
-  "bg-blue-500",
-  "bg-violet-500",
-  "bg-sky-400",
-  "bg-cyan-500",
-];
+import { initWindowTheme } from "../utils/theme";
+import { SegmentStatusLabel } from "./ui/StatusBadge";
 
 function getSavedLang(): UiLang {
   if (typeof window === "undefined") return "tr";
   return window.localStorage.getItem("ddm_ui_lang") === "en" ? "en" : "tr";
 }
 
+function getHost(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname;
+  } catch {
+    return rawUrl;
+  }
+}
+
 export function StandaloneProgressWindow({
   taskId,
   initialTask,
+  initialDetailsOpen = false,
 }: {
   taskId: string;
   initialTask?: DownloadTask | null;
+  initialDetailsOpen?: boolean;
 }) {
   const lang = getSavedLang();
   const dict = getDict(lang);
@@ -63,12 +66,23 @@ export function StandaloneProgressWindow({
   const [task, setTask] = useState<DownloadTask | null>(initialTask ?? null);
   const [snap, setSnap] = useState<TaskProgressSnapshot | undefined>(undefined);
   const [speedHistory, setSpeedHistory] = useState<number[]>([]);
+  const [detailsOpen, setDetailsOpen] = useState(initialDetailsOpen);
   const [speedKbInput, setSpeedKbInput] = useState(
     initialTask?.speed_limit_bps
       ? String(Math.round(initialTask.speed_limit_bps / 1024))
       : "",
   );
+  const [postActionKind, setPostActionKind] = useState<PostAction["kind"]>(
+    initialTask?.post_action?.kind ?? "none",
+  );
+  const [refreshOpen, setRefreshOpen] = useState(false);
+  const [refreshUrlInput, setRefreshUrlInput] = useState("");
   const [busyAction, setBusyAction] = useState(false);
+
+  // Sync light/dark theme with Main Window
+  useEffect(() => {
+    return initWindowTheme();
+  }, []);
 
   // Fetch task + subscribe to live ddm://event updates
   useEffect(() => {
@@ -83,6 +97,9 @@ export function StandaloneProgressWindow({
         setTask(fetched);
         if (fetched?.speed_limit_bps) {
           setSpeedKbInput(String(Math.round(fetched.speed_limit_bps / 1024)));
+        }
+        if (fetched?.post_action?.kind) {
+          setPostActionKind(fetched.post_action.kind);
         }
         setLoading(false);
       } catch {
@@ -209,8 +226,9 @@ export function StandaloneProgressWindow({
 
   const total = snap?.total_bytes ?? task?.total_bytes ?? null;
   const downloaded = snap?.downloaded_bytes ?? task?.downloaded_bytes ?? 0;
-  const speed = task && isActiveStatus(task.status) ? snap?.speed_bps ?? 0 : 0;
-  const eta = task && isActiveStatus(task.status) ? snap?.eta_seconds ?? null : null;
+  const isActive = task ? isActiveStatus(task.status) : false;
+  const speed = isActive ? snap?.speed_bps ?? 0 : 0;
+  const eta = isActive ? snap?.eta_seconds ?? null : null;
   const percent =
     task?.status === "completed"
       ? 100
@@ -248,22 +266,26 @@ export function StandaloneProgressWindow({
 
   if (loading) {
     return (
-      <div className="flex h-screen w-screen flex-col items-center justify-center bg-[#0b1120] text-slate-200">
-        <Loader2 className="h-6 w-6 animate-spin text-sky-400" />
-        <p className="mt-2.5 text-xs text-slate-400">{dict.progressWindow.loading}</p>
+      <div className="flex h-screen w-screen flex-col items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+        <Loader2 className="h-5 w-5 animate-spin text-[var(--accent-fg)]" />
+        <p className="mt-2.5 text-xs text-[var(--text-muted)]">
+          {dict.progressWindow.loading}
+        </p>
       </div>
     );
   }
 
   if (!task) {
     return (
-      <div className="flex h-screen w-screen flex-col items-center justify-center bg-[#0b1120] p-6 text-center text-slate-200">
-        <AlertCircle className="h-8 w-8 text-slate-500" />
-        <p className="mt-3 text-xs text-slate-300">{dict.progressWindow.notFound}</p>
+      <div className="flex h-screen w-screen flex-col items-center justify-center bg-[var(--bg-canvas)] p-6 text-center text-[var(--text-primary)]">
+        <AlertCircle className="h-7 w-7 text-[var(--text-muted)]" />
+        <p className="mt-3 text-xs text-[var(--text-secondary)]">
+          {dict.progressWindow.notFound}
+        </p>
         <button
           type="button"
           onClick={() => void closeCurrentWindow()}
-          className="mt-4 rounded-lg border border-slate-700 bg-slate-800 px-4 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+          className="mt-4 h-8 rounded-md border border-[var(--border-control)] bg-[var(--bg-surface)] px-4 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-surface-hover)]"
         >
           {dict.progressWindow.close}
         </button>
@@ -287,11 +309,20 @@ export function StandaloneProgressWindow({
                 ? "completed"
                 : task.status === "paused"
                   ? "paused"
-                  : isActiveStatus(task.status)
+                  : isActive
                     ? "active"
                     : "pending",
           },
         ];
+
+  const activeSegCount =
+    snap?.active_segments ?? (isActive ? task.max_segments : 0);
+
+  const toggleDetails = () => {
+    const next = !detailsOpen;
+    setDetailsOpen(next);
+    void resizeCurrentWindow(500, next ? 496 : 268);
+  };
 
   const handleApplySpeed = async () => {
     const val = Number(speedKbInput.trim());
@@ -301,6 +332,20 @@ export function StandaloneProgressWindow({
         : Math.round(val * 1024);
     await ddmApi.setTaskSpeedLimit(task.id, limitBps);
     setTask((prev) => (prev ? { ...prev, speed_limit_bps: limitBps } : prev));
+  };
+
+  const handleRefreshUrlSubmit = async () => {
+    const trimmed = refreshUrlInput.trim();
+    if (!trimmed) return;
+    setBusyAction(true);
+    try {
+      const updated = await ddmApi.refreshDownloadUrl(task.id, trimmed, null);
+      setTask(updated);
+      setRefreshOpen(false);
+      setRefreshUrlInput("");
+    } finally {
+      setBusyAction(false);
+    }
   };
 
   const handlePause = async () => {
@@ -331,125 +376,119 @@ export function StandaloneProgressWindow({
     }
   };
 
+  const statusDotClass =
+    task.status === "completed"
+      ? "bg-[var(--status-success)]"
+      : task.status === "failed"
+        ? "bg-[var(--status-danger)]"
+        : task.status === "paused"
+          ? "bg-[var(--status-warning)]"
+          : isActive
+            ? "bg-[var(--accent-solid)]"
+            : "bg-[var(--text-faint)]";
+
   // Speed SVG graph data
   const paddedHistory =
     speedHistory.length >= 60
       ? speedHistory.slice(-60)
       : [...new Array(60 - speedHistory.length).fill(0), ...speedHistory];
   const peakSpeed = Math.max(1024, ...paddedHistory);
-  const svgW = 420;
-  const svgH = 62;
+  const svgW = 320;
+  const svgH = 48;
   const graphPoints = paddedHistory.map((v, i) => {
     const x = (i / Math.max(1, paddedHistory.length - 1)) * svgW;
-    const y = svgH - (v / peakSpeed) * (svgH - 8) - 4;
+    const y = svgH - (v / peakSpeed) * (svgH - 6) - 3;
     return `${x.toFixed(1)},${y.toFixed(1)}`;
   });
   const linePath = `M ${graphPoints.join(" L ")}`;
   const areaPath = `${linePath} L ${svgW},${svgH} L 0,${svgH} Z`;
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#0b1120] text-slate-100 select-none">
-      {/* Header */}
-      <header className="flex items-center justify-between gap-3 border-b border-slate-800 bg-slate-900/90 px-4 py-2.5">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)] select-none">
+      {/* Compact Header */}
+      <header className="flex items-center justify-between gap-3 border-b border-[var(--border-hairline)] bg-[var(--bg-sidebar)] px-4 py-3">
         <div className="flex min-w-0 items-center gap-2.5">
-          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-sky-500/15 text-sky-400">
-            <Activity className="h-4 w-4" />
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]">
+            {task.status === "completed" ? (
+              <CheckCircle2 className="h-4 w-4 text-[var(--status-success)]" />
+            ) : (
+              <File className="h-4 w-4" />
+            )}
           </div>
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h1 className="truncate text-xs font-semibold text-slate-100">
-                {task.filename}
-              </h1>
-              <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 text-[9px] font-bold tracking-wider text-slate-300 uppercase">
-                {task.protocol}
-              </span>
-            </div>
+            <h1 className="truncate text-[14px] font-semibold leading-tight text-[var(--text-primary)]">
+              {task.filename}
+            </h1>
             <p
               title={task.url}
-              className="truncate font-mono text-[10px] text-slate-400"
+              className="mt-0.5 truncate text-[11px] text-[var(--text-muted)]"
             >
-              {task.url}
+              {getHost(task.url)} · {task.protocol.toUpperCase()}
             </p>
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
-          <StatusBadge status={task.status} dict={dict} />
-          <span className="font-mono text-xs font-bold text-sky-400">
+        <div className="flex shrink-0 items-center gap-3">
+          <div className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
+            <span className={`h-1.5 w-1.5 rounded-full ${statusDotClass}`} />
+            <span>{dict.status[task.status]}</span>
+          </div>
+          <span className="tabular-nums text-base font-semibold text-[var(--text-primary)]">
             {percent.toFixed(1)}%
           </span>
         </div>
       </header>
 
       {/* Main Content */}
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3.5">
+      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-4 py-3.5">
+        {/* Conditional Compact Error Banner */}
         {task.status === "failed" && task.error_message && (
-          <div className="flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-[11px] text-rose-200">
-            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
-            <span className="break-all">{task.error_message}</span>
+          <div className="rounded-md border border-[var(--status-danger)]/25 bg-[var(--status-danger-bg)] px-3 py-2 text-[11px] text-[var(--status-danger)]">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">{task.error_message}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setRefreshUrlInput(task.url);
+                  setRefreshOpen((v) => !v);
+                }}
+                className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--status-danger)]/35 bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-danger)] transition hover:bg-[var(--bg-surface-hover)]"
+              >
+                <RefreshCw className="h-3 w-3" />
+                {dict.progressWindow.refreshAddress}
+              </button>
+            </div>
+
+            {refreshOpen && (
+              <div className="mt-2 flex gap-1.5">
+                <input
+                  type="url"
+                  value={refreshUrlInput}
+                  onChange={(e) => setRefreshUrlInput(e.target.value)}
+                  placeholder="https://..."
+                  className="ddm-input h-7 font-mono text-[11px]"
+                />
+                <button
+                  type="button"
+                  disabled={busyAction || !refreshUrlInput.trim()}
+                  onClick={() => void handleRefreshUrlSubmit()}
+                  className="h-7 shrink-0 rounded-md bg-[var(--accent-solid)] px-2.5 text-[11px] font-medium text-white hover:bg-[var(--accent-solid-hover)] disabled:opacity-40"
+                >
+                  {dict.toolbar.apply}
+                </button>
+              </div>
+            )}
           </div>
         )}
 
-        {/* Overall Progress + IDM Info Stats */}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3">
-          <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-800">
-            <div
-              className={`h-full rounded-full transition-all duration-150 ${
-                task.status === "completed"
-                  ? "bg-emerald-500"
-                  : task.status === "failed"
-                    ? "bg-rose-500"
-                    : "bg-gradient-to-r from-sky-500 via-cyan-400 to-sky-400"
-              }`}
-              style={{ width: `${Math.max(0, Math.min(100, percent))}%` }}
-            />
-          </div>
-
-          <div className="mt-2.5 grid grid-cols-3 gap-2 text-[11px] sm:grid-cols-5">
-            <InfoCell
-              label={dict.progressWindow.fileSizeLabel}
-              value={formatBytes(total)}
-            />
-            <InfoCell
-              label={dict.progressWindow.downloadedLabel}
-              value={formatBytes(downloaded)}
-            />
-            <InfoCell
-              label={dict.progressWindow.transferRateLabel}
-              value={formatSpeed(speed)}
-              accent
-            />
-            <InfoCell
-              label={dict.progressWindow.timeLeftLabel}
-              value={formatEta(eta)}
-            />
-            <InfoCell
-              label={dict.progressWindow.resumeCapabilityLabel}
-              value={
-                task.resumable ? dict.progressDialog.yes : dict.progressDialog.no
-              }
-              icon={<ShieldCheck className="h-3 w-3 text-emerald-400" />}
-            />
-          </div>
-        </div>
-
-        {/* Live Multi-Segment Colored Bar + Connections Table */}
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3">
-          <div className="mb-2 flex items-center justify-between text-[11px]">
-            <span className="font-semibold text-slate-200">
-              {dict.progressDialog.segmentMap}
-            </span>
-            <span className="font-mono text-[10px] text-slate-400">
-              {snap?.active_segments ??
-                (isActiveStatus(task.status) ? task.max_segments : 0)}{" "}
-              / {task.max_segments}
-            </span>
-          </div>
-
-          {/* Colored Segment Map */}
-          <div className="relative h-5 w-full overflow-hidden rounded-md border border-slate-800 bg-slate-950">
-            {total && total > 0 ? (
-              segments.map((seg) => {
+        {/* ONE Unified Multi-Segment Progress Bar */}
+        <div>
+          <div className="relative h-2 w-full overflow-hidden rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface-hover)]">
+            {total && total > 0 && task.status !== "completed" ? (
+              segments.map((seg, idx) => {
                 const segEnd = seg.end_byte ?? total - 1;
                 const segSpan = Math.max(1, segEnd - seg.start_byte + 1);
                 const leftPct = (seg.start_byte / total) * 100;
@@ -458,8 +497,14 @@ export function StandaloneProgressWindow({
                   100,
                   (seg.downloaded_bytes / segSpan) * 100,
                 );
-                const activeColor =
-                  SEGMENT_COLORS[seg.index % SEGMENT_COLORS.length];
+                const fillColor =
+                  task.status === "failed" || seg.status === "failed"
+                    ? "bg-[var(--status-danger)]"
+                    : task.status === "paused" || seg.status === "paused"
+                      ? "bg-[var(--status-warning)]"
+                      : idx % 2 === 0
+                        ? "bg-[var(--accent-solid)]"
+                        : "bg-[var(--accent-fg)]";
 
                 return (
                   <div
@@ -469,171 +514,243 @@ export function StandaloneProgressWindow({
                       left: `${leftPct}%`,
                       width: `${widthPct}%`,
                     }}
-                    className="absolute inset-y-0 border-r border-slate-900"
+                    className="absolute inset-y-0 border-r border-[var(--bg-canvas)] last:border-r-0"
                   >
                     <div
                       style={{ width: `${fillPct}%` }}
-                      className={`h-full transition-all duration-150 ${
-                        seg.status === "completed"
-                          ? "bg-emerald-500/90"
-                          : seg.status === "failed"
-                            ? "bg-rose-500/85"
-                            : seg.status === "paused"
-                              ? "bg-amber-500/80"
-                              : activeColor
-                      }`}
+                      className={`h-full transition-all duration-150 ${fillColor}`}
                     />
                   </div>
                 );
               })
             ) : (
               <div
-                className="h-full bg-sky-500/85 transition-all"
-                style={{ width: `${percent}%` }}
+                style={{ width: `${Math.max(0, Math.min(100, percent))}%` }}
+                className={`h-full transition-all duration-150 ${
+                  task.status === "completed"
+                    ? "bg-[var(--status-success)]"
+                    : task.status === "failed"
+                      ? "bg-[var(--status-danger)]"
+                      : task.status === "paused"
+                        ? "bg-[var(--status-warning)]"
+                        : "bg-[var(--accent-solid)]"
+                }`}
               />
             )}
           </div>
-
-          {/* Per-connection table */}
-          <div className="mt-2 max-h-28 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950">
-            <table className="w-full text-left text-[11px]">
-              <thead className="sticky top-0 bg-slate-800/90 text-[10px] font-semibold text-slate-400 uppercase">
-                <tr>
-                  <th className="px-2.5 py-1">{dict.progressWindow.connNum}</th>
-                  <th className="px-2.5 py-1">{dict.progressDialog.range}</th>
-                  <th className="px-2.5 py-1 text-right">
-                    {dict.progressDialog.segDownloaded}
-                  </th>
-                  <th className="px-2.5 py-1">{dict.progressDialog.segStatus}</th>
-                  <th className="px-2.5 py-1 text-right">
-                    {dict.progressDialog.segSpeed}
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70">
-                {segments.map((seg) => {
-                  const segTotal =
-                    seg.end_byte !== null
-                      ? seg.end_byte - seg.start_byte + 1
-                      : null;
-                  return (
-                    <tr key={seg.segment_id}>
-                      <td className="px-2.5 py-1 font-mono text-slate-300">
-                        #{seg.index + 1}
-                      </td>
-                      <td className="px-2.5 py-1 font-mono text-slate-400">
-                        {formatBytes(seg.start_byte)} –{" "}
-                        {seg.end_byte !== null ? formatBytes(seg.end_byte) : "∞"}
-                      </td>
-                      <td className="px-2.5 py-1 text-right font-mono text-slate-200">
-                        {formatBytes(seg.downloaded_bytes)}
-                        {segTotal ? ` / ${formatBytes(segTotal)}` : ""}
-                      </td>
-                      <td className="px-2.5 py-1">
-                        <SegmentStatusLabel status={seg.status} dict={dict} />
-                      </td>
-                      <td className="px-2.5 py-1 text-right font-mono text-sky-400">
-                        {seg.speed_bps > 0 ? formatSpeed(seg.speed_bps) : "—"}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
         </div>
 
-        {/* Speed Graph + Inline Speed Limiter */}
-        <div className="grid grid-cols-3 gap-2.5">
-          <div className="col-span-2 rounded-xl border border-slate-800 bg-slate-900/70 p-2.5">
-            <div className="mb-1 flex items-center justify-between text-[11px]">
-              <span className="font-semibold text-slate-200">
-                {dict.progressDialog.speedGraph}
-              </span>
-              <span className="font-mono text-[10px] text-slate-400">
-                Peak: {formatSpeed(peakSpeed)}
-              </span>
-            </div>
-            <svg
-              viewBox={`0 0 ${svgW} ${svgH}`}
-              className="h-14 w-full rounded-lg border border-slate-800 bg-slate-950"
-              preserveAspectRatio="none"
-            >
-              <path d={areaPath} fill="rgba(14, 165, 233, 0.22)" />
-              <path
-                d={linePath}
-                fill="none"
-                stroke="rgb(56, 189, 248)"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-          </div>
-
-          <div className="flex flex-col justify-center rounded-xl border border-slate-800 bg-slate-900/70 p-2.5">
-            <label className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-              <Gauge className="h-3.5 w-3.5 text-sky-400" />
-              {dict.progressDialog.speedLimiter} (KB/s)
-            </label>
-            <div className="flex gap-1.5">
-              <input
-                type="number"
-                min={0}
-                value={speedKbInput}
-                onChange={(e) => setSpeedKbInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void handleApplySpeed();
-                }}
-                placeholder="∞"
-                className="w-full rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 outline-none focus:border-sky-500"
-              />
-              <button
-                type="button"
-                onClick={() => void handleApplySpeed()}
-                className="rounded-md bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-500"
-              >
-                {dict.toolbar.apply}
-              </button>
-            </div>
-          </div>
+        {/* Clean 4-Column Tabular Telemetry Strip */}
+        <div className="grid grid-cols-4 divide-x divide-[var(--border-hairline)] rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)]">
+          <TelemetryCell
+            label={dict.progressDialog.downloaded}
+            value={
+              total
+                ? `${formatBytes(downloaded)} / ${formatBytes(total)}`
+                : formatBytes(downloaded)
+            }
+          />
+          <TelemetryCell
+            label={dict.progressDialog.transferRate}
+            value={formatSpeed(speed)}
+            accent={speed > 0}
+          />
+          <TelemetryCell
+            label={dict.progressDialog.timeLeft}
+            value={formatEta(eta)}
+          />
+          <TelemetryCell
+            label={dict.progressDialog.activeConnections}
+            value={`${activeSegCount} / ${task.max_segments}`}
+          />
         </div>
+
+        {/* Expanded Details Drawer (ONLY when detailsOpen === true) */}
+        {detailsOpen && (
+          <div className="space-y-2.5 border-t border-[var(--border-hairline)] pt-2.5">
+            {/* Per-connection compact table */}
+            <div className="max-h-[120px] overflow-y-auto rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+              <table className="w-full text-left text-[11px]">
+                <thead className="sticky top-0 border-b border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] text-[10px] font-medium text-[var(--text-muted)]">
+                  <tr>
+                    <th className="px-2.5 py-1">{dict.progressWindow.connNum}</th>
+                    <th className="px-2.5 py-1">{dict.progressDialog.range}</th>
+                    <th className="px-2.5 py-1 text-right">
+                      {dict.progressDialog.segDownloaded}
+                    </th>
+                    <th className="px-2.5 py-1">{dict.progressDialog.segStatus}</th>
+                    <th className="px-2.5 py-1 text-right">
+                      {dict.progressDialog.segSpeed}
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-hairline)]">
+                  {segments.map((seg) => {
+                    const segTotal =
+                      seg.end_byte !== null
+                        ? seg.end_byte - seg.start_byte + 1
+                        : null;
+                    return (
+                      <tr key={seg.segment_id}>
+                        <td className="px-2.5 py-1 tabular-nums text-[var(--text-secondary)]">
+                          #{seg.index + 1}
+                        </td>
+                        <td className="px-2.5 py-1 font-mono text-[10px] text-[var(--text-muted)]">
+                          {formatBytes(seg.start_byte)} –{" "}
+                          {seg.end_byte !== null ? formatBytes(seg.end_byte) : "∞"}
+                        </td>
+                        <td className="px-2.5 py-1 text-right tabular-nums text-[var(--text-primary)]">
+                          {formatBytes(seg.downloaded_bytes)}
+                          {segTotal ? ` / ${formatBytes(segTotal)}` : ""}
+                        </td>
+                        <td className="px-2.5 py-1">
+                          <SegmentStatusLabel status={seg.status} dict={dict} />
+                        </td>
+                        <td className="px-2.5 py-1 text-right tabular-nums text-[var(--accent-fg)]">
+                          {seg.speed_bps > 0 ? formatSpeed(seg.speed_bps) : "—"}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Minimal Speed Sparkline + Speed Limiter & Post-Action */}
+            <div className="grid grid-cols-12 gap-2.5">
+              <div className="col-span-5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] p-2">
+                <div className="mb-1 flex items-center justify-between text-[10px] text-[var(--text-muted)]">
+                  <span>{dict.progressDialog.speedGraph}</span>
+                  <span className="tabular-nums">{formatSpeed(peakSpeed)}</span>
+                </div>
+                <svg
+                  viewBox={`0 0 ${svgW} ${svgH}`}
+                  className="h-11 w-full rounded bg-[var(--bg-surface)]"
+                  preserveAspectRatio="none"
+                >
+                  <path d={areaPath} fill="var(--accent-subtle)" />
+                  <path
+                    d={linePath}
+                    fill="none"
+                    stroke="var(--accent-fg)"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </div>
+
+              <div className="col-span-7 grid grid-cols-2 gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] p-2">
+                <div>
+                  <label className="mb-1 flex items-center gap-1 text-[10px] text-[var(--text-muted)]">
+                    <Gauge className="h-3 w-3" />
+                    <span>{dict.progressDialog.speedLimiter} (KB/s)</span>
+                  </label>
+                  <div className="flex gap-1">
+                    <input
+                      type="number"
+                      min={0}
+                      value={speedKbInput}
+                      onChange={(e) => setSpeedKbInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") void handleApplySpeed();
+                      }}
+                      placeholder="∞"
+                      className="ddm-input h-7 tabular-nums"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleApplySpeed()}
+                      className="h-7 shrink-0 rounded-md bg-[var(--accent-solid)] px-2 text-[11px] font-medium text-white hover:bg-[var(--accent-solid-hover)]"
+                    >
+                      {dict.toolbar.apply}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[10px] text-[var(--text-muted)]">
+                    {dict.progressDialog.postAction}
+                  </label>
+                  <select
+                    value={postActionKind}
+                    onChange={(e) =>
+                      setPostActionKind(e.target.value as PostAction["kind"])
+                    }
+                    className="ddm-input h-7"
+                  >
+                    <option value="none">{dict.postActions.none}</option>
+                    <option value="open_file">{dict.postActions.open_file}</option>
+                    <option value="open_folder">{dict.postActions.open_folder}</option>
+                    <option value="shutdown_system">
+                      {dict.postActions.shutdown_system}
+                    </option>
+                    <option value="sleep_system">{dict.postActions.sleep_system}</option>
+                    <option value="exit_app">{dict.postActions.exit_app}</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* Footer Actions */}
-      <footer className="flex items-center justify-between gap-2 border-t border-slate-800 bg-slate-900/90 px-4 py-2.5">
+      {/* Footer */}
+      <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-sidebar)] px-4 py-2.5">
+        <button
+          type="button"
+          onClick={toggleDetails}
+          aria-expanded={detailsOpen}
+          className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+        >
+          <span>{dict.progressDialog.details}</span>
+          {detailsOpen ? (
+            <ChevronUp className="h-3.5 w-3.5" />
+          ) : (
+            <ChevronDown className="h-3.5 w-3.5" />
+          )}
+        </button>
+
         <div className="flex items-center gap-2">
           {task.status === "completed" ? (
             <>
               <button
                 type="button"
                 onClick={() =>
+                  void ddmApi.openFolder(joinPath(task.destination_dir, task.filename))
+                }
+                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--border-control)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-surface-hover)]"
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+                {dict.progressDialog.openFolder}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
                   void ddmApi.openFile(joinPath(task.destination_dir, task.filename))
                 }
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--accent-solid)] px-3.5 text-xs font-medium text-white transition hover:bg-[var(--accent-solid-hover)]"
               >
                 <CheckCircle2 className="h-3.5 w-3.5" />
                 {dict.progressDialog.openFile}
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  void ddmApi.openFolder(joinPath(task.destination_dir, task.filename))
-                }
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                onClick={() => void closeCurrentWindow()}
+                className="inline-flex h-8 items-center gap-1 rounded-md border border-[var(--border-control)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
               >
-                <FolderOpen className="h-3.5 w-3.5" />
-                {dict.progressDialog.openFolder}
+                <X className="h-3.5 w-3.5" />
+                {dict.progressWindow.close}
               </button>
             </>
           ) : (
             <>
-              {isActiveStatus(task.status) ? (
+              {isActive ? (
                 <button
                   type="button"
                   disabled={busyAction}
                   onClick={() => void handlePause()}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-amber-500 disabled:opacity-40"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--border-control)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-surface-hover)] disabled:opacity-40"
                 >
                   <Pause className="h-3.5 w-3.5" />
                   {dict.progressDialog.pause}
@@ -643,7 +760,7 @@ export function StandaloneProgressWindow({
                   type="button"
                   disabled={busyAction}
                   onClick={() => void handleResume()}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-40"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--accent-solid)] px-3 text-xs font-medium text-white transition hover:bg-[var(--accent-solid-hover)] disabled:opacity-40"
                 >
                   <Play className="h-3.5 w-3.5 fill-current" />
                   {dict.progressDialog.resume}
@@ -653,50 +770,40 @@ export function StandaloneProgressWindow({
                 type="button"
                 disabled={busyAction}
                 onClick={() => void handleCancel()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 px-3 py-1.5 text-xs font-medium text-rose-400 hover:bg-rose-950/40 disabled:opacity-40"
+                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--border-control)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--status-danger)] transition hover:bg-[var(--status-danger-bg)] disabled:opacity-40"
               >
-                <XCircle className="h-3.5 w-3.5" />
                 {dict.progressDialog.cancel}
+              </button>
+              <button
+                type="button"
+                onClick={() => void closeCurrentWindow()}
+                className="inline-flex h-8 items-center gap-1 rounded-md border border-[var(--border-control)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+              >
+                {dict.progressDialog.hideWindow}
               </button>
             </>
           )}
         </div>
-
-        <button
-          type="button"
-          onClick={() => void closeCurrentWindow()}
-          className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-3.5 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800"
-        >
-          <X className="h-3.5 w-3.5" />
-          {task.status === "completed"
-            ? dict.progressWindow.close
-            : dict.progressDialog.hideWindow}
-        </button>
       </footer>
     </div>
   );
 }
 
-function InfoCell({
+function TelemetryCell({
   label,
   value,
   accent,
-  icon,
 }: {
   label: string;
   value: string;
   accent?: boolean;
-  icon?: React.ReactNode;
 }) {
   return (
-    <div className="rounded-lg border border-slate-800 bg-slate-950/90 px-2.5 py-1.5">
-      <div className="flex items-center gap-1 text-[10px] text-slate-400">
-        {icon}
-        <span className="truncate">{label}</span>
-      </div>
+    <div className="px-2.5 py-2">
+      <div className="truncate text-[10px] text-[var(--text-muted)]">{label}</div>
       <div
-        className={`mt-0.5 truncate font-mono text-xs font-semibold ${
-          accent ? "text-sky-400" : "text-slate-100"
+        className={`mt-0.5 truncate tabular-nums text-xs font-semibold ${
+          accent ? "text-[var(--accent-fg)]" : "text-[var(--text-primary)]"
         }`}
       >
         {value}

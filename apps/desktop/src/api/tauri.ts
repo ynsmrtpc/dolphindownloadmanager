@@ -1,11 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import type {
   AppInfoDto,
   AppSettings,
   BatchPreviewDto,
   BrowserDownloadPayload,
+  BrowserIntegrationStatusDto,
   Category,
   ChecksumAlgo,
   ClipboardUrlPayload,
@@ -949,6 +950,28 @@ class MockBackend {
       os: "macos",
     };
   }
+
+  private installedBrowsers: string[] = ["chrome"];
+
+  async getBrowserIntegrationStatus(): Promise<BrowserIntegrationStatusDto> {
+    return {
+      bridge_running: true,
+      http_bridge_addr: "127.0.0.1:17420",
+      native_host_binary: "/usr/local/bin/ddm-native-host",
+      installed_browsers: [...this.installedBrowsers],
+      extension_chrome_dir: "extensions/browser-extension/dist/chrome",
+      extension_firefox_dir: "extensions/browser-extension/dist/firefox",
+    };
+  }
+
+  async installNativeHost(_chromeExtensionIds: string[]): Promise<string[]> {
+    this.installedBrowsers = ["chrome", "brave", "edge", "firefox"];
+    return [...this.installedBrowsers];
+  }
+
+  async openExtensionFolder(browser: "chrome" | "firefox"): Promise<string> {
+    return `extensions/browser-extension/dist/${browser}`;
+  }
 }
 
 const mock = new MockBackend();
@@ -979,6 +1002,15 @@ export async function closeCurrentWindow(): Promise<void> {
     return;
   }
   await getCurrentWindow().close();
+}
+
+export async function resizeCurrentWindow(width: number, height: number): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await getCurrentWindow().setSize(new LogicalSize(width, height));
+  } catch {
+    // ignore resize errors in environments without window control
+  }
 }
 
 export const ddmApi = {
@@ -1227,6 +1259,21 @@ export const ddmApi = {
     return invoke<AppInfoDto>("get_app_info");
   },
 
+  async getBrowserIntegrationStatus(): Promise<BrowserIntegrationStatusDto> {
+    if (!isTauriRuntime()) return mock.getBrowserIntegrationStatus();
+    return invoke<BrowserIntegrationStatusDto>("get_browser_integration_status");
+  },
+
+  async installNativeHost(chromeExtensionIds: string[]): Promise<string[]> {
+    if (!isTauriRuntime()) return mock.installNativeHost(chromeExtensionIds);
+    return invoke<string[]>("install_native_host", { chromeExtensionIds });
+  },
+
+  async openExtensionFolder(browser: "chrome" | "firefox"): Promise<string> {
+    if (!isTauriRuntime()) return mock.openExtensionFolder(browser);
+    return invoke<string>("open_extension_folder", { browser });
+  },
+
   async takePendingBrowserDownload(
     token: string,
   ): Promise<BrowserDownloadPayload | null> {
@@ -1283,5 +1330,10 @@ export const ddmApi = {
     return listen<BrowserDownloadPayload>("ddm://incoming-download", (e) =>
       handler(e.payload),
     );
+  },
+
+  async listenOpenAddModal(handler: () => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<unknown>("ddm://open-add-modal", () => handler());
   },
 };

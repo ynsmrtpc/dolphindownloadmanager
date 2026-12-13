@@ -140,6 +140,7 @@ describe("Dolphin Download Manager UI render checks", () => {
     resetStore();
     const html = withClientSnapshotVerification(() => renderToString(<App />));
     expect(html).toContain("Dolphin DM");
+    expect(html).toContain("Panodan URL Yapıştır");
   });
 
   it("renders <App /> cleanly with populated mock backend data and stable snapshots", async () => {
@@ -151,6 +152,8 @@ describe("Dolphin Download Manager UI render checks", () => {
     expect(html).toContain("Dolphin DM");
     expect(html).toContain(state.tasks[0].filename);
     expect(html).toContain(state.queues[0].name);
+    expect(html).toContain("Hız / Süre");
+    expect(html).toContain("İşlemler");
   });
 
   it("renders ProgressDialog and all feature modals without throwing", async () => {
@@ -194,6 +197,8 @@ describe("Dolphin Download Manager UI render checks", () => {
       { modal: { type: "settings", tab: "connection" }, expectedText: settings.user_agent },
       { modal: { type: "settings", tab: "categories" }, expectedText: categories[0].save_dir },
       { modal: { type: "settings", tab: "browser" }, expectedText: "com.dolphin.downloadmanager" },
+      { modal: { type: "settings", tab: "browser" }, expectedText: "Native Host Kur" },
+      { modal: { type: "settings", tab: "browser" }, expectedText: "chrome://extensions" },
       { modal: { type: "settings", tab: "post" }, expectedText: settings.ffmpeg_path ?? "" },
     ];
 
@@ -371,19 +376,38 @@ describe("Dolphin Download Manager UI render checks", () => {
     expect(htmlWithSubtitles).toContain("checked");
   });
 
-  it("renders StandaloneProgressWindow cleanly for downloading and completed tasks", async () => {
+  it("renders StandaloneProgressWindow cleanly for downloading, details-expanded, and completed tasks", async () => {
     const tasks = await ddmApi.listDownloads();
     const activeTask = tasks.find((t) => t.status === "downloading");
     const completedTask = tasks.find((t) => t.status === "completed");
     expect(activeTask).toBeDefined();
     expect(completedTask).toBeDefined();
 
+    // Default compact collapsed state
     const activeHtml = renderToString(
       <StandaloneProgressWindow taskId={activeTask!.id} initialTask={activeTask!} />,
     );
     expect(activeHtml).toContain(activeTask!.filename);
     expect(activeHtml).toContain("Duraklat");
     expect(activeHtml).toContain("İptal Et");
+    expect(activeHtml).toContain("Ayrıntılar");
+    expect(activeHtml).toContain('aria-expanded="false"');
+    expect(activeHtml).not.toContain("Bayt Aralığı");
+    expect(activeHtml).not.toContain("Hız Geçmişi");
+
+    // Expanded details state
+    const expandedHtml = renderToString(
+      <StandaloneProgressWindow
+        taskId={activeTask!.id}
+        initialTask={activeTask!}
+        initialDetailsOpen={true}
+      />,
+    );
+    expect(expandedHtml).toContain('aria-expanded="true"');
+    expect(expandedHtml).toContain("Bayt Aralığı");
+    expect(expandedHtml).toContain("Hız Geçmişi");
+    expect(expandedHtml).toContain("Hız Sınırlayıcı");
+    expect(expandedHtml).toContain("Tamamlandığında");
 
     const completedHtml = renderToString(
       <StandaloneProgressWindow taskId={completedTask!.id} initialTask={completedTask!} />,

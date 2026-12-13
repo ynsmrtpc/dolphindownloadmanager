@@ -493,7 +493,7 @@ function initDolphinContentScript(): void {
     if (anchor) {
       const { rect } = anchor;
       const top = Math.max(8, Math.min(rect.top + 10, vh - (isExpanded ? 260 : 48)));
-      const right = Math.max(8, Math.min(vw - rect.right + 10, vw - 190));
+      const right = Math.max(8, Math.min(vw - rect.right + 10, vw - 200));
       hostEl.style.top = `${Math.round(top)}px`;
       hostEl.style.right = `${Math.round(right)}px`;
       hostEl.style.bottom = 'auto';
@@ -524,10 +524,8 @@ function initDolphinContentScript(): void {
 
   // --- Shadow DOM Floating Video Panel ---
   const DOLPHIN_SVG = `
-    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true">
-      <path d="M4.5 16.5C6.5 11.5 10.5 6.8 16.8 6.2C18.5 6.0 20.1 6.7 21.2 7.8C19.8 8.3 18.7 9.1 18.0 10.2C18.8 11.2 19.2 12.6 18.8 14.1C16.2 13.8 13.7 14.3 11.7 15.6C9.5 17.0 7.1 17.6 4.5 16.5Z" fill="currentColor"/>
-      <path d="M9.6 8.3L11.2 4.5C12.7 5.2 13.8 6.3 14.3 7.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-      <circle cx="17.2" cy="8.7" r="0.9" fill="#0f172a"/>
+    <svg viewBox="0 0 24 24" width="12" height="12" fill="none" aria-hidden="true">
+      <path d="M4.1 20.4C3.7 20.1 4.1 19.2 4.5 18.4C4.2 16.5 4.8 14.3 6.6 12.7C7.3 12.1 8.1 11.7 8.5 11.4C9.2 9.7 10.3 8.4 11.2 8.7C11.4 8.8 11.0 9.6 11.0 10.2C11.0 11.2 11.8 11.6 13.0 11.2C14.7 10.6 16.4 9.0 16.6 7.5C16.7 6.8 15.8 6.2 15.1 5.5C14.5 4.9 14.4 4.1 14.5 3.6C15.1 4.4 15.9 4.7 16.5 4.8C17.0 4.9 17.2 5.4 17.3 5.6C17.6 5.2 18.2 4.8 18.8 4.8C19.5 4.7 20.1 4.2 20.5 3.8C20.5 4.7 20.1 5.7 19.2 6.4C18.4 7.1 17.6 7.4 17.5 8.1C17.3 10.7 16.2 13.0 14.2 14.9C13.5 15.5 12.8 16.0 12.3 16.3C12.9 16.9 13.7 17.2 14.5 17.3C14.8 17.3 14.7 17.7 14.2 17.9C12.9 18.5 11.2 18.2 9.8 17.4C7.7 18.1 6.1 19.2 5.0 20.2C4.6 20.6 4.3 20.6 4.1 20.4Z" fill="currentColor"/>
     </svg>
   `;
 
@@ -538,10 +536,11 @@ function initDolphinContentScript(): void {
       right: 20px;
       bottom: 20px;
       z-index: 2147483647;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-      color: #f8fafc;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", Inter, system-ui, sans-serif;
+      color: #eceef2;
       pointer-events: auto;
       transition: top 0.12s ease-out, right 0.12s ease-out;
+      -webkit-font-smoothing: antialiased;
     }
 
     * {
@@ -551,56 +550,61 @@ function initDolphinContentScript(): void {
     .ddm-pill {
       display: inline-flex;
       align-items: center;
-      gap: 8px;
-      background: linear-gradient(135deg, rgba(15, 23, 42, 0.94) 0%, rgba(30, 41, 59, 0.94) 100%);
-      backdrop-filter: blur(10px);
-      border: 1px solid rgba(56, 189, 248, 0.55);
+      gap: 6px;
+      height: 30px;
+      padding: 4px 10px 4px 7px;
       border-radius: 9999px;
-      padding: 6px 8px 6px 10px;
-      box-shadow: 0 10px 28px rgba(2, 6, 23, 0.52), 0 0 0 1px rgba(14, 165, 233, 0.2);
+      background: rgba(17, 19, 22, 0.88);
+      -webkit-backdrop-filter: blur(14px) saturate(160%);
+      backdrop-filter: blur(14px) saturate(160%);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.36);
+      opacity: 0.82;
       cursor: pointer;
       user-select: none;
-      transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
+      transition: opacity 0.16s ease, border-color 0.16s ease, background 0.16s ease;
     }
 
     .ddm-pill:hover {
-      transform: translateY(-1px);
-      border-color: rgba(56, 189, 248, 0.9);
-      box-shadow: 0 14px 32px rgba(2, 132, 199, 0.36);
+      opacity: 1;
+      border-color: rgba(255, 255, 255, 0.22);
     }
 
     .ddm-logo {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      width: 22px;
-      height: 22px;
+      width: 18px;
+      height: 18px;
       border-radius: 9999px;
-      background: linear-gradient(135deg, #0284c7, #06b6d4);
+      background: #167896;
       color: #ffffff;
       flex-shrink: 0;
     }
 
     .ddm-pill-label {
-      font-size: 12.5px;
-      font-weight: 600;
-      color: #f8fafc;
+      font-size: 12px;
+      font-weight: 500;
+      color: #eceef2;
       letter-spacing: -0.01em;
       white-space: nowrap;
+      line-height: 1;
     }
 
     .ddm-count {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      min-width: 19px;
-      height: 19px;
+      min-width: 18px;
+      height: 18px;
       padding: 0 5px;
       border-radius: 9999px;
-      background: #0ea5e9;
-      color: #ffffff;
+      background: rgba(255, 255, 255, 0.10);
+      color: #9aa3b0;
       font-size: 11px;
-      font-weight: 700;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      line-height: 1;
     }
 
     .ddm-icon-btn {
@@ -611,8 +615,8 @@ function initDolphinContentScript(): void {
       height: 20px;
       border: none;
       border-radius: 9999px;
-      background: rgba(148, 163, 184, 0.16);
-      color: #cbd5e1;
+      background: rgba(255, 255, 255, 0.08);
+      color: #9aa3b0;
       font-size: 13px;
       line-height: 1;
       cursor: pointer;
@@ -620,18 +624,41 @@ function initDolphinContentScript(): void {
     }
 
     .ddm-icon-btn:hover {
-      background: rgba(248, 113, 113, 0.24);
-      color: #fecaca;
+      background: rgba(255, 255, 255, 0.16);
+      color: #eceef2;
+    }
+
+    .ddm-pill-dismiss {
+      width: 0;
+      height: 18px;
+      padding: 0;
+      margin-left: -6px;
+      opacity: 0;
+      overflow: hidden;
+      transition: opacity 0.14s ease, width 0.14s ease, margin-left 0.14s ease, background 0.14s ease, color 0.14s ease;
+    }
+
+    .ddm-pill:hover .ddm-pill-dismiss,
+    .ddm-pill:focus-within .ddm-pill-dismiss {
+      width: 18px;
+      margin-left: 0;
+      opacity: 1;
+    }
+
+    .ddm-pill-dismiss:hover {
+      background: rgba(224, 90, 90, 0.22);
+      color: #f3a1a1;
     }
 
     .ddm-card {
-      width: 392px;
+      width: 356px;
       max-width: calc(100vw - 24px);
-      background: rgba(15, 23, 42, 0.96);
-      backdrop-filter: blur(12px);
-      border: 1px solid rgba(56, 189, 248, 0.4);
-      border-radius: 14px;
-      box-shadow: 0 18px 42px rgba(2, 6, 23, 0.65);
+      background: rgba(17, 19, 22, 0.95);
+      -webkit-backdrop-filter: blur(16px);
+      backdrop-filter: blur(16px);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 10px;
+      box-shadow: 0 18px 44px rgba(0, 0, 0, 0.56);
       overflow: hidden;
     }
 
@@ -639,9 +666,9 @@ function initDolphinContentScript(): void {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 10px 12px;
-      background: linear-gradient(135deg, rgba(2, 132, 199, 0.24), rgba(6, 182, 212, 0.12));
-      border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+      padding: 9px 11px;
+      background: rgba(255, 255, 255, 0.03);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     }
 
     .ddm-card-title-wrap {
@@ -652,9 +679,10 @@ function initDolphinContentScript(): void {
     }
 
     .ddm-card-title {
-      font-size: 13px;
+      font-size: 12.5px;
       font-weight: 600;
-      color: #f8fafc;
+      color: #eceef2;
+      font-variant-numeric: tabular-nums;
     }
 
     .ddm-header-actions {
@@ -678,9 +706,9 @@ function initDolphinContentScript(): void {
       justify-content: space-between;
       gap: 8px;
       padding: 8px 10px;
-      border-radius: 10px;
-      background: rgba(30, 41, 59, 0.78);
-      border: 1px solid rgba(148, 163, 184, 0.14);
+      border-radius: 8px;
+      background: #1b1e23;
+      border: 1px solid rgba(255, 255, 255, 0.08);
     }
 
     .ddm-item-info {
@@ -691,31 +719,31 @@ function initDolphinContentScript(): void {
     .ddm-item-top {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 5px;
       margin-bottom: 3px;
     }
 
-    .ddm-badge {
+    .ddm-badge,
+    .ddm-badge-hls,
+    .ddm-badge-dash,
+    .ddm-badge-mp4,
+    .ddm-badge-webm,
+    .ddm-badge-mkv,
+    .ddm-badge-other,
+    .ddm-badge-audio,
+    .ddm-badge-hd {
       display: inline-block;
       padding: 2px 6px;
       border-radius: 5px;
       font-size: 10px;
-      font-weight: 700;
-      letter-spacing: 0.03em;
+      font-weight: 600;
+      letter-spacing: 0.02em;
       text-transform: uppercase;
       flex-shrink: 0;
-    }
-
-    .ddm-badge-hls { background: rgba(168, 85, 247, 0.25); color: #d8b4fe; }
-    .ddm-badge-dash { background: rgba(249, 115, 22, 0.25); color: #fdba74; }
-    .ddm-badge-mp4, .ddm-badge-webm, .ddm-badge-mkv, .ddm-badge-other {
-      background: rgba(14, 165, 233, 0.25); color: #7dd3fc;
-    }
-    .ddm-badge-audio { background: rgba(16, 185, 129, 0.25); color: #6ee7b7; }
-    .ddm-badge-hd {
-      background: rgba(14, 165, 233, 0.28);
-      color: #bae6fd;
-      border: 1px solid rgba(56, 189, 248, 0.35);
+      background: rgba(67, 166, 198, 0.16);
+      color: #7cc3d9;
+      border: 1px solid rgba(67, 166, 198, 0.24);
+      font-variant-numeric: tabular-nums;
     }
 
     .ddm-audio-pill {
@@ -723,12 +751,12 @@ function initDolphinContentScript(): void {
       padding: 2px 6px;
       border-radius: 5px;
       font-size: 10px;
-      font-weight: 600;
-      background: rgba(16, 185, 129, 0.2);
-      color: #6ee7b7;
-      border: 1px solid rgba(16, 185, 129, 0.3);
+      font-weight: 500;
+      background: rgba(255, 255, 255, 0.06);
+      color: #9aa3b0;
+      border: 1px solid rgba(255, 255, 255, 0.10);
       flex-shrink: 0;
-      max-width: 96px;
+      max-width: 92px;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -739,18 +767,19 @@ function initDolphinContentScript(): void {
       padding: 2px 6px;
       border-radius: 5px;
       font-size: 10px;
-      font-weight: 600;
-      background: rgba(245, 158, 11, 0.2);
-      color: #fcd34d;
-      border: 1px solid rgba(245, 158, 11, 0.35);
+      font-weight: 500;
+      background: rgba(255, 255, 255, 0.06);
+      color: #9aa3b0;
+      border: 1px solid rgba(255, 255, 255, 0.10);
       flex-shrink: 0;
       white-space: nowrap;
+      font-variant-numeric: tabular-nums;
     }
 
     .ddm-filename {
       font-size: 12px;
       font-weight: 500;
-      color: #f1f5f9;
+      color: #eceef2;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -758,29 +787,29 @@ function initDolphinContentScript(): void {
 
     .ddm-meta {
       font-size: 11px;
-      color: #94a3b8;
+      color: #828b99;
+      font-variant-numeric: tabular-nums;
     }
 
     .ddm-dl-btn {
       border: none;
-      border-radius: 8px;
-      padding: 6px 11px;
+      border-radius: 6px;
+      padding: 6px 10px;
       font-size: 11px;
       font-weight: 600;
-      background: linear-gradient(135deg, #0284c7, #06b6d4);
+      background: #167896;
       color: #ffffff;
       cursor: pointer;
       flex-shrink: 0;
-      transition: opacity 0.15s ease, transform 0.12s ease;
+      transition: background 0.14s ease, opacity 0.14s ease;
     }
 
     .ddm-dl-btn:hover:not(:disabled) {
-      opacity: 0.92;
-      transform: translateY(-0.5px);
+      background: #1b8aab;
     }
 
     .ddm-dl-btn:disabled {
-      opacity: 0.7;
+      opacity: 0.65;
       cursor: default;
     }
   `;
@@ -859,13 +888,9 @@ function initDolphinContentScript(): void {
       label.className = 'ddm-pill-label';
       label.textContent = 'Bu Videoyu İndir';
 
-      const count = document.createElement('span');
-      count.className = 'ddm-count';
-      count.textContent = String(detectedMedia.length);
-
       const dismissBtn = document.createElement('button');
       dismissBtn.type = 'button';
-      dismissBtn.className = 'ddm-icon-btn';
+      dismissBtn.className = 'ddm-icon-btn ddm-pill-dismiss';
       dismissBtn.textContent = '×';
       dismissBtn.title = 'Kapat';
       dismissBtn.addEventListener('click', (e) => {
@@ -879,7 +904,14 @@ function initDolphinContentScript(): void {
         renderPanel();
       });
 
-      pill.append(logo, label, count, dismissBtn);
+      pill.append(logo, label);
+      if (detectedMedia.length > 1) {
+        const count = document.createElement('span');
+        count.className = 'ddm-count';
+        count.textContent = String(detectedMedia.length);
+        pill.append(count);
+      }
+      pill.append(dismissBtn);
       root.appendChild(pill);
       applyHostPosition();
       return;
