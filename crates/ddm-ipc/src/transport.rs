@@ -160,15 +160,21 @@ impl IpcServer {
                     return Ok(());
                 }
                 connect_res = server.connect() => {
-                    connect_res?;
-                    let connected = server;
-                    server = ServerOptions::new().create(&pipe_name)?;
-                    let handler = Arc::clone(&self.handler);
-                    tokio::spawn(async move {
-                        if let Err(err) = handle_framed_stream(connected, handler).await {
-                            debug!("Named pipe IPC client error: {err}");
+                    match connect_res {
+                        Ok(()) => {
+                            let connected = server;
+                            server = ServerOptions::new().create(&pipe_name)?;
+                            let handler = Arc::clone(&self.handler);
+                            tokio::spawn(async move {
+                                if let Err(err) = handle_framed_stream(connected, handler).await {
+                                    debug!("Named pipe IPC client error: {err}");
+                                }
+                            });
                         }
-                    });
+                        Err(err) => {
+                            warn!("Windows Named Pipe IPC connect error: {err}");
+                        }
+                    }
                 }
             }
         }

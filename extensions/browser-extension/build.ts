@@ -1,5 +1,5 @@
 import { cpSync, existsSync, mkdirSync, rmSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 
 const ROOT = resolve(import.meta.dir);
 const DIST_DIR = join(ROOT, 'dist');
@@ -27,8 +27,8 @@ function resolveBrandIconPath(size: number): string {
 async function bundleEntry(entrypoint: string, outfile: string): Promise<void> {
   const result = await Bun.build({
     entrypoints: [entrypoint],
-    outdir: resolve(outfile, '..'),
-    naming: outfile.split('/').pop(),
+    outdir: dirname(outfile),
+    naming: basename(outfile),
     target: 'browser',
     format: 'iife',
     minify: false,

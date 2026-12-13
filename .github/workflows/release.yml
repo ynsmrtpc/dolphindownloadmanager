@@ -94,10 +94,14 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
-            patchelf
+            patchelf \
+            file \
+            curl \
+            wget
 
       - name: Build browser extension resources
         working-directory: extensions/browser-extension
+        shell: bash
         run: |
           bun install
           bun test
@@ -105,12 +109,14 @@ jobs:
 
       - name: Build & test desktop frontend
         working-directory: apps/desktop
+        shell: bash
         run: |
           bun install
           bun test
           bun run build
 
       - name: Build CLI & Native Host release binaries
+        shell: bash
         run: cargo build --release --target ${{ matrix.target }} -p ddm-cli -p ddm-native-host
 
       - name: Stage native host binary for Tauri bundle resources
@@ -122,19 +128,25 @@ jobs:
       - name: Build Tauri desktop installers
         working-directory: apps/desktop
         shell: bash
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "true"
         run: |
           if [[ "${{ runner.os }}" == "macOS" ]]; then
             if ! bunx tauri build --target "${{ matrix.target }}"; then
-              bunx tauri build --target "${{ matrix.target }}" --bundles app
-              STAGE="$(mktemp -d)"
               APP_DIR="../../target/${{ matrix.target }}/release/bundle/macos/Dolphin Download Manager.app"
               DMG_DIR="../../target/${{ matrix.target }}/release/bundle/dmg"
+              rm -rf "${DMG_DIR}"
+              bunx tauri build --target "${{ matrix.target }}" --bundles app
+              STAGE="$(mktemp -d)"
               mkdir -p "${DMG_DIR}"
               cp -R "${APP_DIR}" "${STAGE}/"
               ln -s /Applications "${STAGE}/Applications"
               hdiutil create -volname "Dolphin Download Manager" -srcfolder "${STAGE}" -ov -format UDZO "${DMG_DIR}/Dolphin Download Manager_${{ matrix.target }}.dmg"
               rm -rf "${STAGE}"
             fi
+          elif [[ "${{ runner.os }}" == "Linux" ]]; then
+            bunx tauri build --target "${{ matrix.target }}" --bundles deb,appimage
           else
             bunx tauri build --target "${{ matrix.target }}"
           fi
@@ -148,7 +160,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/ddm${{ matrix.bin_ext }}" "${STAGE}/"
           cp "target/${{ matrix.target }}/release/ddm-native-host${{ matrix.bin_ext }}" "${STAGE}/"
           if [[ "${{ matrix.archive_ext }}" == "zip" ]]; then
-            powershell -Command "Compress-Archive -Path '${STAGE}/*' -DestinationPath 'dist-cli/ddm-cli-host-${{ matrix.target }}.zip' -Force"
+            powershell.exe -NoProfile -Command "Compress-Archive -Path '${STAGE}/*' -DestinationPath 'dist-cli/ddm-cli-host-${{ matrix.target }}.zip' -Force"
           else
             tar -czf "dist-cli/ddm-cli-host-${{ matrix.target }}.tar.gz" -C dist-cli "ddm-${{ matrix.target }}"
           fi
